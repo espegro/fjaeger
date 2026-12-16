@@ -40,6 +40,7 @@ const (
 	scrConsole
 	scrList
 	scrSetup
+	scrRestore
 )
 
 type fieldDef struct {
@@ -55,6 +56,7 @@ const (
 	kConsole
 	kReset
 	kSetup
+	kRestore
 	kProfiles
 	kCreds
 )
@@ -86,6 +88,7 @@ type model struct {
 	menuIdx int
 	section int // zero is the home screen
 	setup   wizard
+	restore restoreWizard
 
 	cur                 act
 	values              []string
@@ -282,6 +285,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateConsole(msg)
 		case scrList:
 			return m.updateList(msg)
+		case scrRestore:
+			return m.updateRestore(msg)
 		case scrSetup:
 			return m.updateSetup(msg)
 		}
@@ -294,6 +299,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, tickCmd())
 		return m, tea.Batch(cmds...)
 
+	case restoreReply:
+		return m.finishRestore(msg)
 	case setupReply:
 		return m.finishSetupStep(msg)
 
@@ -334,7 +341,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusOK = false
 		return m.Update(errMsg(msg.err))
 	case statusMsg:
-		if m.screen == scrSetup {
+		if m.screen == scrSetup || m.screen == scrRestore {
 			return m, nil
 		}
 		first := !m.statusOK
@@ -499,6 +506,10 @@ func (m model) activate(idx int) (tea.Model, tea.Cmd) {
 	m.outputOffset = 0
 	m.menuIdx = idx
 	switch a.kind {
+	case kRestore:
+		m.screen = scrRestore
+		m.restore = restoreWizard{}
+		return m.runRestore(restoreCheck)
 	case kSetup:
 		return m.startSetup()
 	case kStatus:

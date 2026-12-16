@@ -1,0 +1,435 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+type restoreStep int
+
+const (
+	restoreCheck restoreStep = iota
+	restorePIN
+	restoreInit
+	restoreSecrets
+	restoreConfirm
+	restoreApply
+	restoreDone
+	restoreFailed
+)
+
+type restoreWizard struct {
+	step    restoreStep
+	busy    bool
+	drive   restoreDrive
+	backup  backupInfo
+	field   int
+	input   string
+	values  [3]string
+	problem string
+}
+
+type restoreReply struct {
+	step   restoreStep
+	drive  restoreDrive
+	backup backupInfo
+	status Status
+	err    error
+}
+
+func restoreStatus(dev *Device) (Status, error) {
+	raw, err := dev.Exec("STATUS")
+	if err != nil {
+		return Status{}, err
+	}
+	s := ParseStatus(raw)
+	if s.State != "unlocked" && s.State != "locked" {
+		return s, errors.New("Cannot verify device status")
+	}
+	return s, nil
+}
+
+func readyForRestore(s Status) error {
+	switch {
+	case s.State != "unlocked":
+		return errors.New("Unlock the device under Access & setup first.")
+	case s.FlushPending:
+		return errors.New("Writes pending. Keep the device powered and wait for the flush to finish.")
+	case s.Disk != "unlocked":
+		return errors.New("Unlock the drive under Encrypted drive first.")
+	case s.HMAC != "enabled" && s.HMAC != "disabled":
+		return errors.New("Cannot determine HMAC configuration. Check Live status.")
+	}
+	return nil
+}
+
+func restorePrerequisites(dev *Device, s Status, b backupInfo) (restoreStep, error) {
+	if b.format != combined {
+		if s.HMAC == "enabled" {
+			return restoreFailed, errors.New("Legacy backup cannot replace an initialized HMAC store. Use a compatible target.")
+		}
+		return restoreSecrets, nil
+	}
+	if s.HMAC == "enabled" && (s.HMACRoot != "development" || s.HMACPolicy == "") {
+		return restoreFailed, errors.New("Combined restore requires a development HMAC root and a known policy.")
+	}
+	pin := s.CTAPPIN
+	if pin == "" {
+		// Older firmware requires an existing FIDO PIN even for the read-only list.
+		reply, err := dev.Exec("HMAC LIST")
+		switch {
+		case reply == "ERR set a FIDO PIN first":
+			pin = "unset"
+		case err != nil:
+			return restoreFailed, err
+		case reply == "OK no hmac credentials" || strings.HasPrefix(reply, "id="):
+			pin = "set"
+		default:
+			return restoreFailed, errors.New("Cannot determine whether a FIDO PIN is set.")
+		}
+	}
+	if pin == "unset" {
+		return restorePIN, nil
+	}
+	if pin != "set" {
+		return restoreFailed, errors.New("Unknown FIDO PIN status. Check Live status.")
+	}
+	if s.HMAC == "disabled" {
+		return restoreInit, nil
+	}
+	return restoreSecrets, nil
+}
+
+type restoreAccess struct {
+	locate  func(portInfo) (restoreDrive, error)
+	unmount func(restoreDrive) error
+}
+
+func (m model) runRestore(step restoreStep) (tea.Model, tea.Cmd) {
+	m.restore.step = step
+	m.restore.busy = true
+	m.restore.problem = ""
+	// Keep secret arguments only in the operation while it is running.
+	op := m.restore
+	m.restore.values = [3]string{}
+	m.restore.input = ""
+	m.restore.field = 0
+	dev, port, expected := m.device, m.port, m.status
+	return m, m.deviceCmd(func() tea.Msg {
+		return op.execute(dev, port, expected, restoreAccess{locateDrive, restoreDrive.unmount})
+	})
+}
+
+func (w restoreWizard) execute(dev *Device, port portInfo, expected Status, access restoreAccess) (r restoreReply) {
+	r.step = restoreFailed
+	r.status, r.err = restoreStatus(dev)
+	if r.err != nil {
+		return
+	}
+	if r.err = readyForRestore(r.status); r.err != nil {
+		return
+	}
+	r.drive, r.err = access.locate(port)
+	if r.err != nil {
+		return
+	}
+	r.backup, r.err = r.drive.inspect()
+	if r.err != nil {
+		return
+	}
+	if w.step != restoreCheck && (r.drive != w.drive || r.backup != w.backup) {
+		r.err = errors.New("Drive or backup changed. Restart restore and check the target.")
+		return
+	}
+	next, err := restorePrerequisites(dev, r.status, r.backup)
+	if err != nil {
+		r.err = err
+		return
+	}
+	if w.step == restoreCheck {
+		r.step = next
+		return
+	}
+	if w.step == restoreApply {
+		if next != restoreSecrets || expected.HMACPolicy != r.status.HMACPolicy {
+			r.err = errors.New("Target settings changed. Restart restore.")
+			return
+		}
+		cmd := "RESTORE " + strings.Join(w.values[:], " ")
+		if len(cmd) > 95 {
+			r.err = errors.New("Restore exceeds the 95-byte console limit.")
+			return
+		}
+		if r.err = access.unmount(r.drive); r.err != nil {
+			return
+		}
+		current, err := access.locate(port)
+		if err != nil || current.node != r.drive.node || current.mount != "" {
+			r.err = errors.New("Could not verify unmount. Restore was not sent.")
+			return
+		}
+		// The device may have auto-locked while Linux flushed the volume.
+		latest, err := restoreStatus(dev)
+		if err != nil || readyForRestore(latest) != nil || latest.HMAC != r.status.HMAC ||
+			latest.HMACPolicy != r.status.HMACPolicy || latest.HMACRoot != r.status.HMACRoot {
+			r.err = errors.New("Target status changed after unmount. Restore was not sent. Check Live status.")
+			return
+		}
+		reply, err := dev.Exec(cmd)
+		if err != nil {
+			if reply == "ERR failed" {
+				r.err = errors.New("Restore rejected. Check the backup password and file integrity.\nMount the drive again before retrying.")
+			} else if strings.HasPrefix(reply, "ERR ") {
+				r.err = err
+			} else {
+				r.err = errors.New("Restore outcome unknown. Check device status before retrying.")
+			}
+			return
+		}
+		isCombined := r.backup.format == combined
+		ack := "OK restored with new passphrase and PUK"
+		if isCombined {
+			ack = "OK restored; device locked, unlock with new passphrase"
+		}
+		if reply != ack {
+			r.err = errors.New("Unexpected restore reply. Check the device before retrying.")
+			return
+		}
+		after, err := restoreStatus(dev)
+		if err != nil || !restoreVerified(r.status, after, isCombined) {
+			r.err = errors.New("Device reported success, but status could not be verified.\nCheck Live status and credentials before trying anything else.")
+			return
+		}
+		r.status = after
+		r.step = restoreDone
+		return
+	}
+	if w.step != next {
+		r.err = errors.New("Setup changed. Recheck the target before continuing.")
+		return
+	}
+	var cmd, ack string
+	switch w.step {
+	case restorePIN:
+		cmd, ack = "SETPIN "+w.values[0], "OK CTAP2 PIN set"
+	case restoreInit:
+		cmd, ack = "HMAC init", "OK hmac policy saved (experimental development mode)"
+	default:
+		r.err = errors.New("Invalid setup step")
+		return
+	}
+	reply, err := dev.Exec(cmd)
+	if err != nil {
+		r.err = err
+		return
+	}
+	// HMAC init prints a BOOT instruction on a separate line before the ACK.
+	if reply != ack && !strings.HasSuffix(reply, "\n"+ack) {
+		r.err = errors.New("Unexpected setup reply. Check Live status.")
+		return
+	}
+	r.status, r.err = restoreStatus(dev)
+	if r.err != nil {
+		return
+	}
+	if r.err = readyForRestore(r.status); r.err != nil {
+		return
+	}
+	r.step, r.err = restorePrerequisites(dev, r.status, r.backup)
+	if r.err == nil && (r.step == w.step || (w.step == restoreInit && r.step != restoreSecrets)) {
+		r.step = restoreFailed
+		r.err = errors.New("Could not verify setup. Check FIDO PIN and HMAC status.")
+	}
+	return
+}
+
+func restoreVerified(before, after Status, isCombined bool) bool {
+	if after.PUK != "set" || after.Profiles < 1 || after.Profile < 0 || after.HMAC != before.HMAC {
+		return false
+	}
+	if !isCombined {
+		return after.State == "unlocked"
+	}
+	return after.State == "locked" && after.Disk == "locked" &&
+		after.HMACRoot == before.HMACRoot && after.HMACPolicy == before.HMACPolicy &&
+		atoi(after.HMACCreds) >= 0
+}
+
+func (m model) finishRestore(r restoreReply) (tea.Model, tea.Cmd) {
+	if m.screen != scrRestore || !m.restore.busy {
+		return m, nil
+	}
+	m.restore = restoreWizard{step: r.step, drive: r.drive, backup: r.backup}
+	if r.status.State == "locked" || r.status.State == "unlocked" {
+		m.status = r.status
+		m.statusOK = true
+	}
+	if r.err != nil {
+		m.restore.step = restoreFailed
+		m.restore.problem = r.err.Error()
+	}
+	return m, nil
+}
+
+var restoreFields = []string{"Backup password", "New passphrase", "Confirm passphrase", "New recovery PUK", "Confirm recovery PUK"}
+
+func (m model) updateRestore(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	w := &m.restore
+	if w.busy {
+		return m, nil
+	}
+	if k.Type == tea.KeyCtrlC {
+		return m, tea.Quit
+	}
+	if k.Type == tea.KeyEsc || ((w.step == restoreDone || w.step == restoreFailed) && k.Type == tea.KeyEnter) {
+		m.restore = restoreWizard{}
+		m.screen = scrMain
+		return m, m.fetchStatus()
+	}
+	switch w.step {
+	case restoreFailed:
+		if k.String() == "r" {
+			return m.runRestore(restoreCheck)
+		}
+	case restoreInit, restoreConfirm:
+		if k.Paste || k.Type != tea.KeyRunes {
+			return m, nil
+		}
+		if strings.EqualFold(k.String(), "n") {
+			return m.updateRestore(tea.KeyMsg{Type: tea.KeyEsc})
+		}
+		if strings.EqualFold(k.String(), "y") {
+			if w.step == restoreInit {
+				return m.runRestore(restoreInit)
+			}
+			return m.runRestore(restoreApply)
+		}
+	case restorePIN, restoreSecrets:
+		low, high := 8, 64
+		pin := w.step == restorePIN
+		if pin {
+			low, high = 4, 32
+		}
+		switch k.Type {
+		case tea.KeyRunes, tea.KeySpace, tea.KeyTab:
+			val := string(k.Runes)
+			if k.Type != tea.KeyRunes || !validToken(val) || len(w.input)+len(val) > high {
+				w.input = ""
+				w.problem = fmt.Sprintf("Re-enter using at most %d bytes without spaces or controls.", high)
+				return m, nil
+			}
+			w.input += val
+			w.problem = ""
+		case tea.KeyBackspace:
+			w.input = dropRune(w.input)
+			w.problem = ""
+		case tea.KeyEnter:
+			if len(w.input) < low {
+				w.problem = fmt.Sprintf("Use at least %d bytes.", low)
+				return m, nil
+			}
+			idx := (w.field + 1) / 2
+			if pin {
+				idx = 0
+			}
+			confirm := (pin && w.field == 1) || (!pin && w.field > 0 && w.field%2 == 0)
+			if confirm && w.input != w.values[idx] {
+				w.input, w.values[idx] = "", ""
+				w.field--
+				w.problem = "Entries did not match. Enter both again."
+				return m, nil
+			}
+			if !pin && !confirm {
+				remaining := 85 - len(w.values[0]) - len(w.values[1]) - 8*(2-idx)
+				if len(w.input) > remaining {
+					w.problem = fmt.Sprintf("Console limit. Use at most %d bytes here or restart with shorter values.", remaining)
+					return m, nil
+				}
+			}
+			w.values[idx] = w.input
+			w.input, w.problem = "", ""
+			w.field++
+			if pin && confirm {
+				return m.runRestore(restorePIN)
+			}
+			if w.field == len(restoreFields) {
+				w.step = restoreConfirm
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m model) viewRestore() string {
+	w := m.restore
+	var b strings.Builder
+	b.WriteString(headerBar(m) + "\n\n" + titleStyle.Render("Backup & restore  /  Restore") + "\n\n")
+	if w.backup.format != "" {
+		fmt.Fprintf(&b, "  FJAEGER.BAK   %s\n  Target        %s   %s\n", w.backup.format, m.port.serial, w.drive.node)
+		if w.backup.format == combined {
+			fmt.Fprintf(&b, "  HMAC policy   %s  ·  source policy is absent from backups\n", statusOrUnknown(m.status.HMACPolicy))
+			if m.status.HMACPolicy == "auto" || m.status.HMACPolicy == "armed" {
+				b.WriteString(errStyle.Render("  This target allows HMAC use without a PIN.") + "\n")
+			}
+		}
+		b.WriteByte('\n')
+	}
+	if w.busy {
+		switch w.step {
+		case restoreCheck:
+			b.WriteString("Checking target and backup…")
+		case restorePIN:
+			b.WriteString("Saving FIDO PIN…")
+		case restoreInit:
+			b.WriteString("Press and release BOOT within 30 seconds to initialize HMAC.")
+		case restoreApply:
+			b.WriteString("Syncing, unmounting and restoring. Keep the device connected.")
+		}
+		return b.String()
+	}
+	help := "Enter back"
+	switch w.step {
+	case restoreInit:
+		b.WriteString("This backup needs HMAC. Initialize it with PIN + BOOT?\nThe development root is stored in flash. Setup persists if cancelled.\nPress and release BOOT after confirming.")
+		help = "y initialize HMAC · n/Esc cancel"
+	case restorePIN, restoreSecrets:
+		var label string
+		if w.step == restorePIN {
+			b.WriteString("HMAC requires a FIDO PIN. This PIN is saved after confirmation.\n")
+			label = []string{"New FIDO PIN", "Confirm FIDO PIN"}[w.field]
+			b.WriteString("4–32 bytes, no spaces\n")
+		} else {
+			label = restoreFields[w.field]
+			b.WriteString("8–64 bytes each, no spaces · 85 bytes total for all three secrets\n")
+		}
+		fmt.Fprintf(&b, "\n  %s   %s▌", label, strings.Repeat("•", utf8.RuneCountInString(w.input)))
+		help = "Enter continue · Esc cancel"
+	case restoreConfirm:
+		b.WriteString(errStyle.Render("Replace all profiles, credentials, passphrase and PUK on this target?") + "\n")
+		if w.backup.format == combined {
+			b.WriteString("HMAC keys will be replaced. The target keeps its policy.\n")
+		}
+		b.WriteString("Close files on the drive. Linux will unmount it before restore.")
+		help = "y unmount and restore · n/Esc cancel"
+	case restoreDone:
+		b.WriteString(okStyle.Render("Restore accepted · device status verified") + "\n")
+		fmt.Fprintf(&b, "Device %s · profiles %d · active profile %d\n", m.status.State, m.status.Profiles, m.status.Profile)
+		if w.backup.format == combined {
+			fmt.Fprintf(&b, "HMAC credentials %s · unlock with the new passphrase.\n", statusOrUnknown(m.status.HMACCreds))
+			b.WriteString("Compare the policy with the original before relying on LUKS.\n")
+			b.WriteString("To change it, unlock the device and open HMAC & LUKS.\n")
+		}
+		b.WriteString("Verify credentials and test login before retiring the original.")
+	case restoreFailed:
+		help = "r recheck · Enter/Esc back"
+	}
+	if w.problem != "" {
+		b.WriteString("\n" + errStyle.Render(w.problem))
+	}
+	b.WriteString("\n\n" + tip(help))
+	return b.String()
+}

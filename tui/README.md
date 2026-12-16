@@ -72,6 +72,36 @@ back. Press `d` to switch devices or `q` to quit from Home or a group.
   Factory reset requires an unlocked device, confirmation and a fresh BOOT
   press and release.
 
+## Guided restore on Linux
+
+1. Unlock the target device and its encrypted drive. Mount the drive in
+   Linux and copy `FJAEGER.BAK` to its root. Keep an independent copy on
+   the computer. Locking the drive can remove its temporary copy.
+2. Open **Backup & restore → Restore backup from drive**. Check the target
+   serial number and detected format. The TUI matches the serial port and
+   block device through their common USB parent in sysfs. It reads the mounted
+   FAT volume and recognizes legacy v2/v3 and combined v1 backups.
+3. For a combined backup, the wizard offers to set a missing FIDO PIN and
+   initialize HMAC if needed. On older firmware it uses `HMAC LIST` to check
+   whether the PIN is set. Confirm initialization with `y`, then press and
+   release BOOT within 30 seconds. These setup changes persist if you cancel.
+   Legacy restore requires a target without an initialized HMAC store.
+4. Enter the backup password, then enter the new passphrase and PUK twice
+   each. Use 8–64 bytes per value without spaces, up to 85 bytes in total
+   for the current console protocol. Check the target policy before confirming.
+5. Close files and windows on the target drive. Press `y` to replace the
+   target credentials. The TUI checks the file again, syncs and unmounts
+   the selected drive with `udisksctl` (UDisks2), and sends RESTORE only
+   after verifying the unmount. Keep the device connected. If an error occurs,
+   check device status and mount the unlocked drive again before retrying.
+
+Only the firmware authenticates and decrypts the backup. The TUI checks
+the restore reply and reads back device status. Combined restore locks the
+device and retains the target's HMAC policy. A newly initialized target uses
+PIN + BOOT. The source policy is absent from the backup. Compare policies
+and test login and any LUKS recovery path before retiring the original. See
+[backup contents and limitations](../docs/backup-reset.md).
+
 ## Device access
 
 The dial-out user needs `dialout` group access:

@@ -22,6 +22,8 @@ func (m model) View() string {
 		return m.viewConsole()
 	case scrList:
 		return m.viewList()
+	case scrRestore:
+		return m.viewRestore()
 	case scrSetup:
 		return m.viewSetup()
 	}
@@ -196,9 +198,6 @@ func (m model) viewPrompt() string {
 		}
 		b.WriteString("  " + errStyle.Render("Confirm? ") + selStyle.Render("(y/N)") + "\n\n")
 		b.WriteString(tip("y to proceed, any other key to cancel"))
-		if a.build(nil) == "RESTORE" {
-			b.WriteString("\n\n  Existing credentials and recovery secrets will be replaced.")
-		}
 	} else {
 		if step := a.code; step != nil {
 			fmt.Fprintf(&b, "  %d–%d bytes, no spaces\n\n", step.min, step.max)

@@ -47,7 +47,7 @@ var sections = []section{
 	}},
 	{title: "Backup & restore", hint: "Export or restore an encrypted backup", items: []act{
 		command("Save backup to drive", "BACKUP", false, fieldDef{"Backup password", true}),
-		command("Restore backup from drive", "RESTORE", true, fieldDef{"Backup password", true}, fieldDef{"New passphrase", true}, fieldDef{"New PUK", true}),
+		{kind: kRestore, label: "Restore backup from drive"},
 	}},
 	{title: "HMAC & LUKS", hint: "Credentials and authorization policy", items: []act{
 		command("List credentials", "HMAC LIST", false),
