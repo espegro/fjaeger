@@ -53,6 +53,18 @@ int main(void) {
     assert(fj_keys_profile_select(0));
     assert(fj_keys_backup_restore(&backup));
     assert(fj_keys_active_profile() == 1);
+    fj_security_t sec = {.ctap_pin_blocked = 1, .ctap_pin_fail = 5};
+    assert(fj_keys_set_security(&sec));
+    assert(fj_keys_set_ctap2_pin((uint8_t[16]){42}));
+    fj_keys_init();
+    assert(fj_keys_get_security(&sec) && !sec.ctap_pin_fail && !sec.ctap_pin_blocked);
+    backup.ctap2[0].in_use = true;
+    backup.ctap2[0].rp_len = FJ_RP_MAX + 1;
+    assert(!fj_keys_backup_restore(&backup));
+    backup.ctap2[0].rp_len = 0;
+    backup.ctap2[0].user_id_len = FJ_USER_ID_LEN + 1;
+    assert(!fj_keys_backup_restore(&backup));
+    backup.ctap2[0].user_id_len = 0;
     backup.active_profile = FJ_NUM_PROFILES;
     assert(!fj_keys_backup_restore(&backup));
     assert(fj_keys_active_profile() == 1);

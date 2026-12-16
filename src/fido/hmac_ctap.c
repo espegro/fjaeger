@@ -16,9 +16,11 @@ static size_t error(uint8_t *out,size_t cap,uint8_t value) {
     out[0]=value; return 1;
 }
 static bool text_eq(fj_cbor_reader *r,fj_cbor_item *it,const char *s) {
-    uint8_t buf[32]; size_t n=0, expected=strlen(s);
-    return it->type==FJ_CBOR_TSTR &&
-           fj_cbor_read_bytes(r,it,buf,sizeof(buf),&n) && n==expected && memcmp(buf,s,n)==0;
+    if (it->type != FJ_CBOR_TSTR || !fj_cbor_skip(r,it)) {
+        r->pos = r->len;
+        return false;
+    }
+    return it->val == strlen(s) && memcmp(r->buf + it->start,s,(size_t)it->val)==0;
 }
 static bool bstr(fj_cbor_reader *r,fj_cbor_item *it,uint8_t *out,size_t size) {
     size_t n=0; return it->type==FJ_CBOR_BSTR &&

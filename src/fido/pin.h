@@ -41,7 +41,7 @@ size_t fj_ctap2_client_pin(const uint8_t *req, size_t len,
                            uint8_t *out, size_t cap);
 
 /* Verify a 16-byte pinUvAuthParam (protocol 1) for 'message' against the
- * current pinUvAuthToken. Returns true on success. */
+ * current pinUvAuthToken for profile management. Requires an unlocked session. */
 bool fj_pin_verify_auth(const uint8_t *message, size_t message_len,
                         const uint8_t param[16]);
 

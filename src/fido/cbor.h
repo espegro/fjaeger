@@ -47,6 +47,7 @@ bool fj_cbor_ok(const fj_cbor_writer *w);
 void fj_cbor_uint(fj_cbor_writer *w, uint64_t v);
 void fj_cbor_neg(fj_cbor_writer *w, uint64_t magnitude); /* encodes -1-magnitude */
 void fj_cbor_bstr(fj_cbor_writer *w, const uint8_t *data, size_t len);
+void fj_cbor_tstr_len(fj_cbor_writer *w, const char *s, size_t len);
 void fj_cbor_tstr(fj_cbor_writer *w, const char *s);
 void fj_cbor_array(fj_cbor_writer *w, size_t n);
 void fj_cbor_map(fj_cbor_writer *w, size_t n);

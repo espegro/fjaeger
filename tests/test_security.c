@@ -351,6 +351,8 @@ static void reset_fixture(void) {
     backup_writes = 0;
     backup_deletes = 0;
     memset(&backup_payload, 0, sizeof(backup_payload));
+    backup_payload.active_profile_valid = 1;
+    backup_payload.profiles[0].in_use = true;
     fj_state_brute_success(FJ_BRUTE_PASS);
     fj_state_brute_success(FJ_BRUTE_PUK);
     fj_state_brute_success(FJ_BRUTE_DISK);
@@ -531,6 +533,8 @@ static void test_master_key_at_rest(void) {
     /* Setting a PIN creates and wraps the master key M. */
     assert(fj_state_set_passphrase("testpass1"));
     assert(fj_keys_master_key_set());
+    assert(!fj_state_cwk(m));
+    assert(fj_state_unlock("testpass1"));
     assert(fj_state_cwk(m));
 
     /* The wrapped form stored in flash must differ from the plaintext M. */
@@ -619,6 +623,11 @@ static void test_backup_restore(void) {
     assert(fj_state_backup_write("backup-pass"));
     assert(backup_len > 0);
     assert(backup_writes == 1);
+    char too_long[66];
+    memset(too_long, 'x', 65);
+    too_long[65] = 0;
+    assert(!fj_state_backup_restore("backup-pass", too_long, "valid-puk"));
+    assert(!fj_state_backup_restore("backup-pass", "valid-pass", too_long));
     static fj_state_job_t pending_backup;
     fj_state_job_start(&pending_backup, FJ_JOB_BACKUP, "backup-pass", NULL, NULL);
     assert(pending_backup.busy);
@@ -702,6 +711,11 @@ static void test_restore_v2_backup(void) {
     memcpy(backup_store + header + sizeof(legacy), tag, sizeof(tag));
     backup_len = header + sizeof(legacy) + sizeof(tag);
     fj_state_lock();
+    legacy.ctap2[11].user_id_len = FJ_USER_ID_LEN + 1;
+    memcpy(backup_store + header, &legacy, sizeof(legacy));
+    assert(!fj_state_backup_restore("backup-pass", "new-passphrase", "new-recovery"));
+    legacy.ctap2[11].user_id_len = 0;
+    memcpy(backup_store + header, &legacy, sizeof(legacy));
     assert(fj_state_backup_restore("backup-pass", "new-passphrase", "new-recovery"));
     assert(fj_state_cwk(recovered) && memcmp(original, recovered, sizeof(original)) == 0);
     assert(backup_payload.active_profile == 1 && backup_payload.ctap2[11].credential_id[0] == 0x55);
@@ -798,7 +812,10 @@ static void test_lock_cancels_secret_jobs(void) {
 
     assert(fj_state_unlock("testpass1"));
     unsigned before = token_reset_count;
+    fj_state_brute_failure(FJ_BRUTE_CTAP);
+    assert(!fj_state_brute_ok(FJ_BRUTE_CTAP));
     assert(fj_state_set_ctap2_pin("1234"));
+    assert(fj_state_brute_ok(FJ_BRUTE_CTAP));
     assert(token_reset_count == before + 1);
 }
 

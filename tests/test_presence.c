@@ -90,5 +90,14 @@ int main(void) {
     assert(!waiting && hmac_dispatched==2); drain();
     hmac_policy.mode=FJ_HMAC_PIN;
     frame(1,0x10,hmget,2); assert(!waiting && hmac_dispatched==3 && !hmac_present && reply(0x10,0));
+    uint8_t pin[] = {6};
+    frame(1,0x10,pin,sizeof(pin));
+    assert(dispatched == 3);
+    tick(1);
+    assert(dispatched == 4 && reply(0x10,0));
+    frame(1,0x10,pin,sizeof(pin));
+    session_epoch++;
+    tick(1);
+    assert(dispatched == 4 && reply(0x10,0x27));
     puts("presence transport tests: ok");
 }

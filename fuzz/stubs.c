@@ -13,6 +13,7 @@
 fj_ctap2_cred_t fuzz_persisted[FJ_CTAP2_CREDS];
 static uint8_t random_byte = 1;
 
+bool fj_hmac_runtime_enabled(void) { return false; }
 fj_state_t fj_state_get(void) { return FJ_STATE_UNLOCKED; }
 bool fj_state_ctap2_pin_configured(void) { return true; }
 void fj_state_brute_success(fj_brute_ctx_t ctx) { (void)ctx; }

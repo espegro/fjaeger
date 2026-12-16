@@ -5,13 +5,14 @@
 #include <string.h>
 #include "hardware/flash.h"
 _Alignas(4) uint8_t test_flash[PICO_FLASH_SIZE_BYTES];
-static bool fail_program;
+static bool fail_program, ignore_writes;
 void flash_range_erase(uint32_t offset, size_t count) {
     assert(offset + count <= sizeof(test_flash));
-    memset(test_flash + offset, 0xff, count);
+    if (!ignore_writes) memset(test_flash + offset, 0xff, count);
 }
 void flash_range_program(uint32_t offset, const uint8_t *data, size_t count) {
     assert(offset + count <= sizeof(test_flash));
+    if (ignore_writes) return;
     if (fail_program) count = 64;
     memcpy(test_flash + offset, data, count);
 }
@@ -82,6 +83,21 @@ int main(void) {
     assert(!fj_store_commit());
     fail_program = false;
     assert(fj_keys_presence_button());
+    assert(fj_keys_set_timeout(100));
+    assert(fj_keys_set_timeout(101));
+    ignore_writes = true;
+    assert(!fj_keys_set_timeout(102)); /* inactive copy is still valid but stale */
+    ignore_writes = false;
+    assert(store.timeout_sec == 101);
+    unsigned previous = active_copy;
+    assert(fj_keys_set_passphrase((uint8_t[32]){33}, (uint8_t[16]){13}));
+    assert((unsigned)active_copy != previous);
+    for (size_t i=0; i<STORE_SLOT_SIZE; i++)
+        assert(((const uint8_t *)flash_record(previous))[i]==0xff);
+    previous = active_copy;
+    all[0].in_use = false;
+    assert(fj_keys_ctap2_save(all));
+    assert(!record_valid(flash_record(previous)));
     fj_keys_wipe();
     for (size_t i = FLASH_OFFSET_BYTES; i < PICO_FLASH_SIZE_BYTES; i++) assert(test_flash[i] == 0xff);
     test_flash[FLASH_OFFSET_BYTES] = 0; /* Not an erased or readable store. */

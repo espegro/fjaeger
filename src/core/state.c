@@ -6,6 +6,7 @@
 #include "state.h"
 #include "crypto.h"
 #include "keys.h"
+#include "backup_validation.h"
 #include "job.h"
 #include "msc_disk.h"
 #include "ctap2.h"
@@ -143,6 +144,7 @@ bool fj_state_set_ctap2_pin(const char *pin) {
     memcpy(ctap2_pin_verifier, sha, 16);
     fj_secure_zero(sha, sizeof(sha));
     ctap2_pin_configured = true;
+    fj_state_brute_success(FJ_BRUTE_CTAP);
     fj_pin_reset_token();
     return true;
 }
@@ -225,7 +227,7 @@ void fj_state_factory_reset(void) {
 }
 
 bool fj_state_cwk(uint8_t out[32]) {
-    if (!master_available) return false;
+    if (state != FJ_STATE_UNLOCKED || !master_available) return false;
     memcpy(out, master, 32);
     return true;
 }
@@ -377,9 +379,8 @@ static void job_start_setpass(fj_state_job_t *j, const char *a1) {
     if (pass_configured && state != FJ_STATE_UNLOCKED) { j->result = FJ_RES_BAD_SECRET; j->busy = false; return; }
     fj_random(j->salt[0], 16);
     fj_random(j->salt[1], 16);
-    if (!fj_keys_master_key_set() && !master_available) {
-        fj_random(master, sizeof(master));
-        master_available = true;
+    if (fj_keys_master_key_set() && !master_available) {
+        j->result = FJ_RES_ERR; j->busy = false; return;
     }
     if (!job_begin_kdf(j, 0, a1, j->salt[0])) { j->result = FJ_RES_ERR; j->busy = false; return; }
     j->phase = 0;
@@ -394,14 +395,19 @@ static void job_run_setpass(fj_state_job_t *j) {
     }
     if (!kdf_chunk_done(&j->kdf[1])) return;
     uint8_t enc[32];
-    for (int i = 0; i < 32; i++) enc[i] = master[i] ^ j->kdf[1].out[i];
+    /* A first SETPASS leaves the device locked. Keep the new master local. */
+    if (master_available) memcpy(enc, master, sizeof(enc));
+    else fj_random(enc, sizeof(enc));
+    for (int i = 0; i < 32; i++) enc[i] ^= j->kdf[1].out[i];
     fj_store_begin();
     if (!fj_keys_set_passphrase(j->kdf[0].out, j->salt[0])) { fj_store_abort(); j->result = FJ_RES_ERR; j->busy = false; return; }
-    pass_configured = true;
-    memcpy(pass_hash, j->kdf[0].out, 32);
-    memcpy(pass_salt, j->salt[0], 16);
     if (!fj_keys_set_master_pin_wrap(enc, j->salt[1])) { fj_store_abort(); j->result = FJ_RES_ERR; j->busy = false; return; }
     j->result = fj_store_commit() ? FJ_RES_OK : FJ_RES_ERR;
+    if (j->result == FJ_RES_OK) {
+        pass_configured = true;
+        memcpy(pass_hash, j->kdf[0].out, 32);
+        memcpy(pass_salt, j->salt[0], 16);
+    }
     j->busy = false;
 }
 
@@ -666,6 +672,9 @@ static void job_run_restore(fj_state_job_t *j) {
         } else {
             memcpy(&j->payload, j->blob + BACKUP_HEADER, sizeof(j->payload));
         }
+        if (!fj_backup_keys_valid(&j->payload)) {
+            j->result = FJ_RES_ERR; j->busy = false; return;
+        }
 restore_derive:
         fj_random(j->salt[1], 16);
         fj_random(j->salt[2], 16);
@@ -744,6 +753,11 @@ void fj_state_job_start(fj_state_job_t *j, fj_job_kind_t kind,
     j->result = FJ_RES_ERR;
     j->busy = true;
     j->lock_epoch = lock_epoch;
+    if ((a1 && strlen(a1) >= sizeof(j->a1)) ||
+        (a2 && strlen(a2) >= sizeof(j->a2)) ||
+        (a3 && strlen(a3) >= sizeof(j->a3))) {
+        j->result = FJ_RES_BAD_SECRET; j->busy = false; return;
+    }
     if (a1) { strncpy(j->a1, a1, sizeof(j->a1) - 1); j->a1[sizeof(j->a1) - 1] = '\0'; }
     if (a2) { strncpy(j->a2, a2, sizeof(j->a2) - 1); j->a2[sizeof(j->a2) - 1] = '\0'; }
     if (a3) { strncpy(j->a3, a3, sizeof(j->a3) - 1); j->a3[sizeof(j->a3) - 1] = '\0'; }

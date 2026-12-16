@@ -11,7 +11,12 @@ deleting a credential from the device does not delete its backup copies.
 
 Unlock the device and disk, then run `BACKUP <password>`. Copy `FJAEGER.BAK`
 to a secure location before locking: the device deletes that temporary file
-when the drive locks. If the host does not show the file, flush and unmount the
+when the drive locks. A new `BACKUP` erases the previous temporary file
+before writing its replacement. Keep an external copy in case the write fails.
+If the file chain is damaged, lock cleanup can remain pending. Forcing a lock
+discards pending writes and may leave the backup on the encrypted disk.
+
+If the host does not show the file, flush and unmount the
 volume and remount it while the drive remains unlocked. Do not format the drive.
 Avoid logging commands containing passwords.
 

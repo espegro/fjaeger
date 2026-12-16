@@ -1,5 +1,6 @@
 #include "combined_backup.h"
 #include "crypto.h"
+#include "backup_validation.h"
 #include <string.h>
 
 #define INNER_LABEL "Fjaeger combined backup hmac v1"
@@ -9,24 +10,8 @@ static void put_u32(uint8_t *p,uint32_t x) {
 static uint32_t get_u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
 }
-_Static_assert(sizeof(bool)==1,"combined backup requires one-byte bool fields");
-static bool bool_byte_valid(const bool *p) {
-    uint8_t value; memcpy(&value,p,1); return value<=1;
-}
 bool fj_combined_backup_keys_valid(const fj_backup_payload_t *p) {
-    if (!p || p->active_profile_valid!=1 || p->active_profile>=FJ_NUM_PROFILES) return false;
-    for (unsigned i=0;i<FJ_NUM_PROFILES;i++) {
-        if (!bool_byte_valid(&p->profiles[i].in_use)) return false;
-        if (p->profiles[i].in_use && !memchr(p->profiles[i].name,0,sizeof(p->profiles[i].name))) return false;
-    }
-    if (!p->profiles[p->active_profile].in_use) return false;
-    for (unsigned i=0;i<FJ_CTAP2_CREDS;i++) {
-        const fj_ctap2_cred_t *c=&p->ctap2[i];
-        if (!bool_byte_valid(&c->in_use) || !bool_byte_valid(&c->resident)) return false;
-        if (c->in_use && (c->profile_id>=FJ_NUM_PROFILES || !p->profiles[c->profile_id].in_use ||
-                          c->rp_len>FJ_RP_MAX || c->user_id_len>FJ_USER_ID_LEN)) return false;
-    }
-    return true;
+    return fj_backup_keys_valid(p);
 }
 bool fj_combined_backup_pair_valid(const fj_backup_payload_t *keys,
                                    const fj_hmac_snapshot_t *hmac) {

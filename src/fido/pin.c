@@ -8,6 +8,7 @@
 #include "crypto.h"
 #include "keys.h"
 #include "state.h"
+#include "hmac_runtime.h"
 
 /* authenticatorClientPIN request keys */
 #define R_PROTOCOL       0x01
@@ -33,6 +34,7 @@
 #define ERR_INVALID_PARAMETER 0x02
 #define ERR_MISSING_PARAMETER 0x14
 #define ERR_INVALID_COMMAND   0x01
+#define ERR_OPERATION_DENIED  0x27
 #define ERR_PIN_INVALID       0x31
 #define ERR_PIN_BLOCKED       0x32
 
@@ -40,11 +42,13 @@
 static uint8_t auth_priv[32];                 /* ephemeral key-agreement key */
 static uint8_t pin_token[FJ_PIN_TOKEN_LEN];   /* the pinUvAuthToken */
 static bool    token_valid = false;
+static bool    token_hmac_only;
 /* A boot token or a token issued in legacy dummy-PIN mode is never proof
  * that a configured PIN was entered. */
 static bool    token_pin_verified = false;
 
 void fj_pin_init(void) {
+    token_hmac_only = fj_state_get() != FJ_STATE_UNLOCKED;
     token_pin_verified = false;
     if (!fj_ecdsa_generate_private(auth_priv))
         fj_secure_zero(auth_priv, sizeof(auth_priv));
@@ -270,6 +274,7 @@ static size_t get_pin_token(const uint8_t *req, size_t len,
     result = w.len + 1;
     token_valid = true;
     token_pin_verified = fj_state_ctap2_pin_configured();
+    token_hmac_only = fj_state_get() != FJ_STATE_UNLOCKED;
 cleanup:
     fj_secure_zero(secret, sizeof(secret));
     fj_secure_zero(left16, sizeof(left16));
@@ -352,13 +357,18 @@ size_t fj_ctap2_client_pin(const uint8_t *req, size_t len,
             return w.len + 1;
         }
         case SC_GET_PIN_TOKEN:
+            /* Locked LUKS assertions can require a verified PIN. Never issue
+             * a dummy token while locked or grant profile access with it. */
+            if (fj_state_get() != FJ_STATE_UNLOCKED &&
+                (!fj_hmac_runtime_enabled() || !fj_state_ctap2_pin_configured()))
+                return ctap_err(out, cap, ERR_OPERATION_DENIED);
             return get_pin_token(req, len, out, cap);
         default:
             return ctap_err(out, cap, ERR_INVALID_COMMAND);
     }
 }
 
-bool fj_pin_verify_auth(const uint8_t *message, size_t message_len,
+static bool verify_token_mac(const uint8_t *message, size_t message_len,
                         const uint8_t param[16]) {
     if (!token_valid) return false;
     uint8_t mac[32];
@@ -368,8 +378,14 @@ bool fj_pin_verify_auth(const uint8_t *message, size_t message_len,
     return ok;
 }
 
+bool fj_pin_verify_auth(const uint8_t *message, size_t message_len,
+                        const uint8_t param[16]) {
+    return !token_hmac_only && fj_state_get() == FJ_STATE_UNLOCKED &&
+           verify_token_mac(message, message_len, param);
+}
+
 bool fj_pin_verify_user_auth(const uint8_t *message, size_t message_len,
                              const uint8_t param[16]) {
     return token_pin_verified && fj_state_ctap2_pin_configured() &&
-           fj_pin_verify_auth(message, message_len, param);
+           verify_token_mac(message, message_len, param);
 }

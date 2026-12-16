@@ -251,6 +251,7 @@ Connect to the console (e.g. `screen /dev/ttyACM0 115200`):
 | `DISK UNBLOCK <puk>` | Clear the disk-PIN lock; the correct disk PIN is still required |
 | `DISK LOCK` | Lock/unmount the drive |
 | `DISK STATUS` | Show drive state |
+| `DISK FORMAT YES` | Erase and rebuild the entire encrypted drive. Requires device unlock and prompts for the disk PIN if unmounted. |
 | `PROFILE LIST` | Show all profiles, active marker and credential count |
 | `PROFILE CREATE <id> <name>` | Create a new empty profile |
 | `PROFILE SELECT <id>` | Select and persist the active profile |
@@ -274,6 +275,12 @@ Connect to the console (e.g. `screen /dev/ttyACM0 115200`):
 > `LOCK` and auto-relock also close the drive, and `DISK UNLOCK` requires the
 > device to be unlocked.
 
+> **Drive recovery** — If the boot sector or CRC table fails verification,
+> the device clears the disk key. To discard all files, run `DISK FORMAT YES`
+> and enter the disk PIN when prompted. Keep the device powered, the console
+> connected and the device unlocked until completion. Formatting and first
+> setup rewrite the entire drive. An interruption may require another format.
+
 > **Backup/restore:** The encrypted backup contains profile and credential
 > material, including initialized hmac credentials. It is not a disk image and
 > does not contain the disk encryption key or CTAP2 PIN. Copy it off the device
@@ -295,7 +302,8 @@ Connect to the console (e.g. `screen /dev/ttyACM0 115200`):
 `FACTORY RESET YES` requires an unlocked device and a new BOOT press and
 release. It erases profiles, FIDO and hmac credentials, PINs, PUK and disk
 encryption keys. Encrypted disk data remains in flash but becomes inaccessible;
-firmware, OTP and external backups are not erased. `RESET` only reboots.
+firmware, OTP and external backups are not erased.
+`RESET` closes the disk and reboots once pending writes and backup cleanup succeed.
 
 Each LUKS2 FIDO token records its credential ID and salt in the LUKS header.
 Before deleting a credential, compare its hexadecimal ID from `HMAC LIST` with
@@ -315,7 +323,8 @@ Requests time out after 30 seconds and may be cancelled by the client. To
 return to automatic mode, hold BOOT while sending `PRESENCE auto` over the
 console. The BOOT press is separate from the device unlock passphrase.
 
-The console echoes input itself, so keep local echo OFF in your terminal
+The console masks inline passwords, passphrases, PINs and PUKs.
+Keep local echo OFF in your terminal
 (the terminal would otherwise show secrets in cleartext). Secret entry
 (passphrase, PUK, PINs) is masked as `*` and the set/change commands ask for
 the value twice to confirm. The firmware wipes its command and secret buffers
@@ -339,9 +348,13 @@ operations are allowed.
 - A profile is **not** a shared key — each credential has its own random
   P-256 key.
 - CTAP2 credentials are stored in flash (up to 64) in a CRC-checked A/B format,
-  written defer-ably from the main loop. Attestation is `none`. Deleting a
-  profile makes its credentials unusable; a factory wipe (5 wrong PUKs) deletes
-  all profiles and credentials.
+  written from the main loop. After a credential deletion or a change of
+  wrapping secrets, the firmware verifies the new record and erases the
+  previous slot. Startup retries an interrupted erase. This cannot revoke
+  copies already taken from flash or external backups.
+- Profile listing, credential listing, deletion and CTAP credential management
+  require device unlock. A PIN token issued while locked for the separate
+  hmac store cannot authorize profile operations after unlock.
 
 ### Create a non-resident key
 
@@ -540,7 +553,7 @@ limitations.
     stored in cleartext in the last blocks of the partition) is checked when
     blocks are read, so corrupted blocks are detected rather than served to the
     host. On a mount-time metadata corruption the drive fails closed (it is not
-    auto-reformatted); the user must explicitly reset the drive. CRC-32 is
+    auto-reformatted). Recovery with `DISK FORMAT YES` destroys all files. CRC-32 is
     corruption detection only — it is not cryptographic authentication.
   - Writing large files is slow and wears flash, because every sector update
     requires a flash erase.

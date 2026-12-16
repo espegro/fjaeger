@@ -7,6 +7,9 @@ TEST_BUILD_DIR=$(mktemp -d /tmp/fjaeger-tests.XXXXXX)
 trap 'rm -rf -- "$TEST_BUILD_DIR"' EXIT
 
 TESTS=(
+    "test_console_access:tests/test_console_access.c:-Wl,--gc-sections:-ffunction-sections -Itests/usb_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"
+    "test_msc_disk:tests/test_msc_disk.c:-Wl,--gc-sections:-ffunction-sections -Itests/usb_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"
+    "test_msc_recovery:tests/test_msc_recovery.c src/core/keys.c src/core/crypto.c:-lmbedcrypto -Wl,--gc-sections:-ffunction-sections -DPICO_FLASH_SIZE_BYTES=16777216u -Itests/usb_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"
     "test_factory_confirm:tests/test_factory_confirm.c src/core/factory_confirm.c src/fido/hmac_presence.c::-Isrc/core -Isrc/fido"
     "test_hmac_transport:tests/test_hmac_transport.c src/fido/u2f.c src/fido/hmac_presence.c src/fido/hmac_ctap.c src/fido/hmac_request.c src/fido/hmac_assertion.c src/fido/hmac_enroll.c src/fido/hmac_store.c src/fido/hmac_policy.c src/fido/hmac_secret.c src/fido/hmac_backup.c src/fido/hmac_root.c src/fido/hmac_credential.c src/fido/cbor.c src/core/restore_journal.c src/core/crypto.c:-lmbedcrypto:-Itests/presence_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/led"
     "test_combined_state_job:tests/test_combined_state_job.c src/core/state.c src/core/keys_stage.c src/core/combined_backup.c src/core/combined_password_job.c src/core/combined_device_backup.c src/core/combined_device_restore.c src/core/restore_boot.c src/core/restore_prepared.c src/core/restore_bundle.c src/core/factory_wipe.c src/core/restore_coordinator.c src/fido/hmac_config.c src/fido/hmac_store.c src/fido/hmac_backup.c src/fido/hmac_root.c src/fido/hmac_credential.c src/core/restore_journal.c src/core/crypto.c:-lmbedcrypto -Wl,--wrap=fj_factory_wipe_halt:-Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"

@@ -11,6 +11,7 @@ static bool hmac_enabled;
 bool fj_hmac_runtime_enabled(void) { return hmac_enabled; }
 #include "keys.h"
 #include "state.h"
+#include "pin.h"
 
 static fj_ctap2_cred_t persisted[FJ_CTAP2_CREDS];
 static uint8_t random_byte = 1;
@@ -21,7 +22,8 @@ static bool external_lookup(void *ctx,const uint8_t id[16]) {
     (void)ctx; return reject_all_external || id[0]==0x99;
 }
 
-fj_state_t fj_state_get(void) { return FJ_STATE_UNLOCKED; }
+static bool locked;
+fj_state_t fj_state_get(void) { return locked ? FJ_STATE_LOCKED : FJ_STATE_UNLOCKED; }
 bool fj_state_ctap2_pin_configured(void) { return ctap2_pin_configured; }
 
 void fj_state_brute_success(fj_brute_ctx_t ctx) { (void)ctx; }
@@ -145,10 +147,14 @@ bool fj_aes_gcm_decrypt(const uint8_t key[32], const uint8_t nonce[12],
     return fj_aes_gcm_decrypt_with_aad(key, nonce, tag, NULL, 0, in, len, out);
 }
 
+static uint8_t mac_msg[65];
+static size_t mac_len;
 bool fj_hmac_sha256(const uint8_t *key, size_t key_len,
                     const uint8_t *data, size_t len,
                     uint8_t out[32]) {
-    (void)key; (void)key_len; (void)data; (void)len;
+    (void)key; (void)key_len;
+    mac_len = len;
+    if (len && len <= sizeof(mac_msg)) memcpy(mac_msg, data, len);
     memset(out, 0, 32);
     return true;
 }
@@ -317,6 +323,23 @@ static void test_resident_aad(void) {
     fj_ctap2_task();                               /* persist to flash store */
     assert(persisted[0].in_use && persisted[0].resident);
 
+    /* An oversized, unrelated descriptor must not hide a valid middle ID. */
+    fj_cbor_writer list;
+    fj_cbor_writer_init(&list,request+1,sizeof(request)-1);
+    request[0] = 2;
+    fj_cbor_map(&list,3);
+    fj_cbor_uint(&list,1); fj_cbor_tstr(&list,"ssh:");
+    fj_cbor_uint(&list,2); fj_cbor_bstr(&list,(uint8_t[32]){0},32);
+    fj_cbor_uint(&list,3); fj_cbor_array(&list,3);
+    uint8_t unrelated[33] = {0};
+    for (unsigned i=0; i<3; i++) {
+        fj_cbor_map(&list,2);
+        fj_cbor_tstr(&list,"id");
+        fj_cbor_bstr(&list, i==1 ? persisted[0].credential_id : unrelated, i==0 ? 33 : 16);
+        fj_cbor_tstr(&list,"type"); fj_cbor_tstr(&list,"public-key");
+    }
+    assert(fj_ctap2_dispatch(request,list.len+1,response,sizeof(response)) > 1 && response[0]==0);
+
     /* sign before reload */
     len = discovery_request(request, sizeof(request));
     len = fj_ctap2_dispatch(request, len, response, sizeof(response));
@@ -461,6 +484,77 @@ static void test_cbor_limits(void) {
     assert(!fj_cbor_skip(&r, &item));
 }
 
+static void test_management(void) {
+    uint8_t out[256];
+    uint8_t query[22] = {0x0a,0xa2,1,2,4,0x50};
+    uint8_t token[128] = {6}, coordinate[32] = {1}, hash[16] = {2};
+    fj_cbor_writer t;
+    fj_cbor_writer_init(&t,token+1,sizeof(token)-1);
+    fj_cbor_map(&t,4);
+    fj_cbor_uint(&t,1); fj_cbor_uint(&t,1);
+    fj_cbor_uint(&t,2); fj_cbor_uint(&t,5);
+    fj_cbor_uint(&t,3); fj_cbor_map(&t,3);
+    fj_cbor_neg(&t,0); fj_cbor_uint(&t,1);
+    fj_cbor_neg(&t,1); fj_cbor_bstr(&t,coordinate,32);
+    fj_cbor_neg(&t,2); fj_cbor_bstr(&t,coordinate,32);
+    fj_cbor_uint(&t,6); fj_cbor_bstr(&t,hash,16);
+    memset(persisted, 0, sizeof(persisted));
+    fj_ctap2_cred_t *cr = &persisted[0];
+    cr->in_use = cr->resident = true;
+    memset(cr->rp, 'r', sizeof(cr->rp));
+    cr->rp_len = sizeof(cr->rp);
+    memset(cr->user_id, 'u', sizeof(cr->user_id));
+    cr->user_id_len = sizeof(cr->user_id);
+    memset(cr->credential_id, 0x55, sizeof(cr->credential_id));
+    fj_ctap2_init();
+    fj_pin_init();
+    locked = true;
+    hmac_enabled = true;
+    ctap2_pin_configured = false;
+    assert(fj_ctap2_dispatch(token,t.len+1,out,sizeof(out)) == 1 && out[0] == 0x27);
+    ctap2_pin_configured = true;
+    assert(fj_ctap2_dispatch(token,t.len+1,out,sizeof(out)) > 1 && out[0] == 0);
+    assert(fj_pin_verify_user_auth(NULL,0,(uint8_t[16]){0}));
+    for (unsigned cmd = 1; cmd <= 6; cmd++) {
+        query[3] = cmd;
+        assert(fj_ctap2_dispatch(query, sizeof(query), out, sizeof(out)) == 1 && out[0] == 0x27);
+    }
+    locked = false;
+    query[3] = 2;
+    assert(fj_ctap2_dispatch(query,sizeof(query),out,sizeof(out)) == 1 && out[0] == 0x33);
+    hmac_enabled = false;
+    assert(fj_ctap2_dispatch(token,t.len+1,out,sizeof(out)) > 1 && out[0] == 0);
+    assert(fj_ctap2_dispatch(query, sizeof(query), out, sizeof(out)) > 73);
+    assert(out[0] == 0 && out[7] == 0x78 && out[8] == 64);
+    assert(!memcmp(out + 9, cr->rp, 64) && out[73] == 4);
+
+    uint8_t req[96] = {0x0a};
+    fj_cbor_writer w;
+    fj_cbor_writer_init(&w, req+1, sizeof(req)-1);
+    fj_cbor_map(&w,4);
+    fj_cbor_uint(&w,1); fj_cbor_uint(&w,6);
+    fj_cbor_uint(&w,2);
+    size_t start = w.len + 1;
+    fj_cbor_map(&w,1); fj_cbor_uint(&w,2);
+    fj_cbor_map(&w,2);
+    fj_cbor_tstr(&w,"id"); fj_cbor_bstr(&w,cr->credential_id,16);
+    fj_cbor_tstr(&w,"type"); fj_cbor_tstr(&w,"public-key");
+    size_t params_len = w.len + 1 - start;
+    fj_cbor_uint(&w,3); fj_cbor_uint(&w,1);
+    fj_cbor_uint(&w,4); fj_cbor_bstr(&w,(uint8_t[16]){0},16);
+    locked = true;
+    assert(fj_ctap2_dispatch(req,w.len+1,out,sizeof(out)) == 1 && out[0] == 0x27);
+    locked = false;
+    req[w.len] = 1;
+    assert(fj_ctap2_dispatch(req,w.len+1,out,sizeof(out)) == 1 && out[0] == 0x33);
+    req[w.len] = 0;
+    assert(fj_ctap2_dispatch(req,w.len+1,out,sizeof(out)) == 1 && out[0] == 0);
+    assert(mac_len == params_len + 1 && mac_msg[0] == 6);
+    assert(!memcmp(mac_msg + 1,req + start,params_len));
+    fj_ctap2_task();
+    assert(!persisted[0].in_use);
+}
+
 int main(void) {
     uint8_t request[512];
     uint8_t response[512];
@@ -524,6 +618,7 @@ int main(void) {
     assert(response[2] == 0x01 && response[3] == 0xa2);
     assert(response[4] == 0x62 && response[5] == 'i' && response[6] == 'd');
 
+    test_management();
     test_resident_aad();
     test_ed25519_credential();
     test_credential_capacity();

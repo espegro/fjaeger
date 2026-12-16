@@ -53,6 +53,7 @@ typedef enum {
     /* disk-layer jobs (msc_disk.c) */
     FJ_JOB_DISK_SETPIN,
     FJ_JOB_DISK_UNLOCK,
+    FJ_JOB_DISK_FORMAT,
     FJ_JOB_DISK_UNBLOCK,
 } fj_job_kind_t;
 
@@ -94,6 +95,7 @@ typedef struct {
     uint8_t enc[32];
     uint8_t nonce[12];
     uint8_t tag[16];
+    uint32_t format_remaining;
     bool first_time;          /* DISK SETPIN first set vs re-key */
 
     fj_state_job_t puk;       /* embedded PUK verification (DISK UNBLOCK) */
@@ -110,6 +112,7 @@ void fj_state_job_cancel(fj_state_job_t *j);
 /* msc_disk.c: start/step a disk-layer job. */
 void fj_disk_job_start(fj_disk_job_t *j, fj_job_kind_t kind, const char *a1);
 bool fj_disk_job_step(fj_disk_job_t *j);
+void fj_disk_job_cancel(fj_disk_job_t *j);
 
 #ifdef __cplusplus
 }

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "keys.h"
+#include "backup_validation.h"
 #include "flash_layout.h"
 #include "keys_stage_internal.h"
 #include "crypto.h"
@@ -217,16 +218,40 @@ static bool generation_newer(uint32_t a, uint32_t b) {
     return (int32_t)(a - b) > 0;
 }
 
-static void erase_legacy_if_needed(void) {
+static bool erase_legacy_if_needed(void) {
     const uint8_t *old = (const uint8_t *)(XIP_BASE + LEGACY_STORE_OFFSET);
     for (size_t i = 0; i < 2u * FLASH_SECTOR_SIZE; i++) {
         if (old[i] != 0xff) {
             uint32_t ints = save_and_disable_interrupts();
             flash_range_erase(LEGACY_STORE_OFFSET, 2 * FLASH_SECTOR_SIZE);
             restore_interrupts(ints);
-            return;
+            for (size_t j = 0; j < 2u * FLASH_SECTOR_SIZE; j++)
+                if (old[j] != 0xff) return false;
+            break;
         }
     }
+    return true;
+}
+
+/* Compare the committed records so a reset between commit and retirement
+ * retries the erase. A torn erase leaves an invalid peer to finish clearing. */
+static bool retire_obsolete_copy(void) {
+    const fj_store_record_t *peer = flash_record(1u - (unsigned)active_copy);
+    const fj_store_payload_t *old = &peer->payload;
+    if (peer->magic == STORE_MAGIC && peer->version > STORE_VERSION) return false;
+    bool retire = !record_valid(peer) ||
+        memcmp(old->pass_hash, store.pass_hash, sizeof(store.pass_hash)) ||
+        memcmp(old->puk_hash, store.puk_hash, sizeof(store.puk_hash)) ||
+        memcmp(old->ctap2_verifier, store.ctap2_verifier, sizeof(store.ctap2_verifier)) ||
+        memcmp(old->disk_secret_enc, store.disk_secret_enc, sizeof(store.disk_secret_enc)) ||
+        memcmp(old->m_enc_pin, store.m_enc_pin, sizeof(store.m_enc_pin)) ||
+        memcmp(old->m_enc_puk, store.m_enc_puk, sizeof(store.m_enc_puk));
+    for (unsigned i = 0; !retire && i < FJ_CTAP2_CREDS; i++) {
+        if (old->ctap2[i].in_use &&
+            (!store.ctap2[i].in_use || memcmp(old->ctap2[i].credential_id,
+                store.ctap2[i].credential_id, FJ_CRED_ID_LEN))) retire = true;
+    }
+    return !retire || fj_keys_restore_erase_inactive(active_generation);
 }
 
 static void load_from_flash(void) {
@@ -235,6 +260,10 @@ static void load_from_flash(void) {
     bool a_valid = record_valid(a);
     bool b_valid = record_valid(b);
 
+    if (a_valid && b_valid && a->generation == b->generation && memcmp(a,b,sizeof(*a))) {
+        store_loaded = false;
+        return;
+    }
     if (a_valid || b_valid) {
         unsigned selected = a_valid && (!b_valid || generation_newer(a->generation,
                                                                       b->generation))
@@ -245,7 +274,7 @@ static void load_from_flash(void) {
         active_generation = record->generation;
         store_loaded = true;
         /* Finish a migration if power failed during legacy erasure. */
-        erase_legacy_if_needed();
+        store_loaded = erase_legacy_if_needed() && retire_obsolete_copy();
         return;
     }
 
@@ -271,7 +300,7 @@ static void load_from_flash(void) {
         }
         /* Retaining the v16 sectors would retain obsolete secrets after PIN
          * changes. The validated v17 copy is durable before erasing them. */
-        erase_legacy_if_needed();
+        store_loaded = erase_legacy_if_needed() && retire_obsolete_copy();
         return;
     }
 
@@ -353,12 +382,16 @@ static bool write_store(void) {
     flash_range_program(offset, program_buf, sizeof(program_buf));
     restore_interrupts(ints);
 
-    if (!record_valid(flash_record(target))) return false;
+    bool verified = record_valid(flash_record(target)) &&
+                    memcmp(flash_record(target), record, sizeof(*record)) == 0;
+    memset(program_buf, 0, sizeof(program_buf));
+    if (!verified) return false;
     active_copy = (int)target;
     active_generation = generation;
     /* Publish restored profile selection only after the transaction is saved. */
     active_profile = store.active_profile;
-    return true;
+    store_loaded = retire_obsolete_copy();
+    return store_loaded;
 }
 
 /* ------------------------------------------------------------------ */
@@ -449,6 +482,7 @@ bool fj_keys_stage_activate_image(const void *image, size_t length,
     if (!plan || !fj_keys_stage_image_valid(image,length,plan->new_keys_generation)) return false;
     const fj_store_record_t *a=flash_record(0), *b=flash_record(1);
     bool av=record_valid(a), bv=record_valid(b);
+    if (av && bv && a->generation == b->generation && memcmp(a,b,sizeof(*a))) return false;
     /* A prior attempt may already have completed. Refuse a different record
      * with the same generation rather than treating it as the transaction. */
     if (av && a->generation==plan->new_keys_generation) {
@@ -481,7 +515,10 @@ static bool store_write_commit(void) {
         store_dirty = true;
         return true;
     }
-    return write_store();
+    if (write_store()) return true;
+    if (store_loaded && active_copy >= 0)
+        memcpy(&store, &flash_record((unsigned)active_copy)->payload, sizeof(store));
+    return false;
 }
 
 void fj_store_begin(void) {
@@ -536,9 +573,7 @@ bool fj_keys_backup_fill(fj_backup_payload_t *out) {
 }
 
 bool fj_keys_backup_restore(const fj_backup_payload_t *in) {
-    if (!store_loaded || !in) return false;
-    if (!in->active_profile_valid || in->active_profile >= FJ_NUM_PROFILES ||
-        !in->profiles[in->active_profile].in_use) return false;
+    if (!store_loaded || !fj_backup_keys_valid(in)) return false;
     memcpy(store.ctap2, in->ctap2, sizeof(store.ctap2));
     memcpy(store.profiles, in->profiles, sizeof(store.profiles));
     store.active_profile = in->active_profile;
@@ -567,6 +602,7 @@ void fj_keys_get_passphrase(uint8_t pbkdf2_hash[32], uint8_t salt[16]) {
 bool fj_keys_set_ctap2_pin(const uint8_t verifier[16]) {
     memcpy(store.ctap2_verifier, verifier, 16);
     store.ctap2_pin_configured = 1;
+    store.ctap_pin_fail = store.ctap_pin_blocked = 0;
     return store_write_commit();
 }
 
@@ -779,7 +815,6 @@ bool fj_keys_profile_select(unsigned profile) {
 
     store.active_profile = (uint8_t)profile;
     store.active_profile_valid = 1;
-    active_profile = (int)profile;
     return store_write_commit();
 }
 

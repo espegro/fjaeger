@@ -3,7 +3,9 @@
 #include <stdint.h>
 #define FLASH_SECTOR_SIZE 4096u
 #define FLASH_PAGE_SIZE 256u
+#ifndef PICO_FLASH_SIZE_BYTES
 #define PICO_FLASH_SIZE_BYTES (256 * 1024u)
+#endif
 extern uint8_t test_flash[PICO_FLASH_SIZE_BYTES];
 #define XIP_BASE ((uintptr_t)test_flash)
 void flash_range_erase(uint32_t offset, size_t count);

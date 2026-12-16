@@ -74,6 +74,9 @@ typedef struct {
 
 static rx_t rx;
 static bool rx_active = false;
+static bool pin_pending;
+static uint32_t pin_epoch;
+static fj_state_t pin_state;
 
 /* Outbound reports */
 typedef struct {
@@ -181,6 +184,7 @@ static void send_hid(uint32_t cid, uint8_t cmd, const uint8_t *payload, uint16_t
 }
 
 void fj_u2f_init(void) {
+    pin_pending = false;
     rx_active = false;
     memset(&rx, 0, sizeof(rx));
     out_head = out_tail = 0;
@@ -363,6 +367,15 @@ static void process_rx(void) {
         return;
     }
 
+    /* clientPIN may persist retry counters. Reserve rx until the main loop
+     * can process the request outside the USB callback. */
+    if (cmd == U2FHID_CBOR && len && rx.buf[0] == 0x06) {
+        pin_pending = true;
+        pin_epoch = fj_state_session_epoch();
+        pin_state = fj_state_get();
+        return;
+    }
+
     if (cmd==U2FHID_CBOR && fj_hmac_runtime_enabled() && len && (rx.buf[0]==1 || rx.buf[0]==2)) {
         fj_hmac_route_t route=fj_hmac_ctap_classify(rx.buf,len);
         if (route==FJ_HMAC_ROUTE_INVALID) {
@@ -422,6 +435,10 @@ void fj_u2f_hid_rx(const uint8_t *report, size_t len) {
     if (len < U2FHID_FRAME_LEN) return;
 
     uint32_t cid = rd_be32(report);
+    if (pin_pending) {
+        send_error(cid, ERR_CHANNEL_BUSY);
+        return;
+    }
     uint8_t cmd = report[4];
 
     if (cmd & TYPE_INIT) {
@@ -470,6 +487,18 @@ void fj_u2f_hid_rx(const uint8_t *report, size_t len) {
 }
 
 void fj_u2f_task(void) {
+    if (pin_pending) {
+        if (tud_mounted()) {
+            if (pin_epoch == fj_state_session_epoch() && pin_state == fj_state_get()) {
+                handle_cbor(rx.cid, rx.buf, rx.len);
+            } else {
+                uint8_t denied = 0x27;
+                send_hid(rx.cid, U2FHID_CBOR, &denied, 1);
+            }
+        }
+        memset(&rx, 0, sizeof(rx));
+        pin_pending = false;
+    }
     if (presence_pending) {
         uint32_t now = to_ms_since_boot(get_absolute_time());
         if (!tud_mounted() || fj_state_session_epoch()!=presence_epoch ||

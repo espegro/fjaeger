@@ -55,6 +55,7 @@ static char line[LINE_MAX];
 static size_t line_len = 0;
 static bool was_connected = false;
 static bool last_was_cr = false;
+static bool discard_line;
 static bool presence_auto_pending;
 static uint32_t presence_auto_started, presence_release_since;
 static bool presence_release_seen;
@@ -71,7 +72,7 @@ static fj_hmac_mode_t hmac_change_mode;
 typedef enum {
     SEC_NONE,
     SEC_SETPASS, SEC_SETPIN, SEC_SETPUK, SEC_DISK_SETPIN,
-    SEC_UNLOCK, SEC_UNLOCKPUK, SEC_DISK_UNLOCK,
+    SEC_UNLOCK, SEC_UNLOCKPUK, SEC_DISK_UNLOCK, SEC_DISK_FORMAT,
 } sec_action_t;
 static sec_action_t pending_secret = SEC_NONE;
 static char secret1[LINE_MAX], secret2[LINE_MAX];
@@ -135,6 +136,7 @@ static const char *secret_entry_label(sec_action_t a) {
     case SEC_DISK_SETPIN: return "Enter disk PIN: ";
     case SEC_UNLOCK:      return "Passphrase: ";
     case SEC_UNLOCKPUK:   return "Recovery PUK: ";
+    case SEC_DISK_FORMAT: return "Disk PIN to erase drive: ";
     case SEC_DISK_UNLOCK: return "Disk PIN: ";
     default:              return ": ";
     }
@@ -166,13 +168,14 @@ static void job_print_result(void) {
                                       ? "OK restored; device locked, unlock with new passphrase"
                                       : "OK restored with new passphrase and PUK"; break;
         case FJ_JOB_DISK_SETPIN: m = "OK disk pin set"; break;
+        case FJ_JOB_DISK_FORMAT: m = "OK drive formatted (all data erased)"; break;
         case FJ_JOB_DISK_UNLOCK: m = "OK disk unlocked"; break;
         case FJ_JOB_DISK_UNBLOCK: m = "OK disk PIN unblocked; use DISK UNLOCK <pin>"; break;
         default:                 m = "OK"; break;
         }
         break;
     case FJ_RES_BLOCKED:
-        m = (k == FJ_JOB_DISK_UNLOCK)
+        m = (k == FJ_JOB_DISK_UNLOCK || k == FJ_JOB_DISK_FORMAT)
                 ? "ERR disk PIN blocked, use DISK UNBLOCK <puk>"
                 : "ERR passphrase blocked, use UNLOCKPUK <puk>";
         break;
@@ -180,7 +183,7 @@ static void job_print_result(void) {
         {
             fj_security_t sec = {0};
             fj_keys_get_security(&sec);
-            if (k == FJ_JOB_DISK_UNLOCK)
+            if (k == FJ_JOB_DISK_UNLOCK || k == FJ_JOB_DISK_FORMAT)
                 snprintf(buf, sizeof(buf), "ERR bad disk pin (%u/%u left)",
                          (unsigned)(FJ_MAX_PIN_FAILS - sec.disk_fail),
                          (unsigned)FJ_MAX_PIN_FAILS);
@@ -202,7 +205,9 @@ static void job_print_result(void) {
         }
         break;
     case FJ_RES_DRIVE:
-        m = "ERR drive not mounted; DISK UNLOCK <pin> first";
+        m = (k == FJ_JOB_DISK_UNLOCK || k == FJ_JOB_DISK_FORMAT)
+            ? "ERR disk integrity or write failure; DISK FORMAT YES erases all data"
+            : "ERR drive not mounted; DISK UNLOCK <pin> first";
         break;
     case FJ_RES_WRONG_PUK: m = "ERR wrong PUK"; break;
     case FJ_RES_NO_PUK:    m = "ERR no PUK configured"; break;
@@ -239,6 +244,29 @@ static char *next_token(char **cursor) {
     if (*p) *p++ = '\0';
     *cursor = p;
     return start;
+}
+
+/* Inspect only complete words in the current prefix. Recompute after edits
+ * so backspacing across a separator also changes the echo policy. */
+static char inline_echo(const char *prefix, size_t len, char c) {
+    if (isspace((unsigned char)c)) return c;
+    size_t i = 0;
+    for (unsigned word = 0; word < 2; word++) {
+        while (i < len && isspace((unsigned char)prefix[i])) i++;
+        size_t start = i;
+        while (i < len && !isspace((unsigned char)prefix[i])) i++;
+        if (i == len) return c;
+        size_t n = i - start;
+        const char *token = prefix + start;
+        if (!word && n == 4 && !strncasecmp(token, "disk", n)) continue;
+        static const char *const secrets[] = {
+            "unlock", "unlockpuk", "puk", "setpin", "setpass", "backup", "restore", "unblock"
+        };
+        for (size_t j = 0; j < sizeof(secrets) / sizeof(secrets[0]); j++)
+            if (n == strlen(secrets[j]) && !strncasecmp(token, secrets[j], n)) return '*';
+        return c;
+    }
+    return c;
 }
 
 static bool parse_uint(const char *s, unsigned long *value) {
@@ -627,11 +655,12 @@ static void cmd_disk(const char *sub, char *rest) {
             outln("ERR no disk key; use DISK SETPIN <pin> first");
             return;
         }
-        if (!fj_msc_format()) {
-            outln("ERR drive not mounted; DISK UNLOCK <pin> first");
+        if (!fj_msc_is_ready()) {
+            begin_secret(SEC_DISK_FORMAT);
             return;
         }
-        outln("OK drive formatted (all data erased)");
+        fj_disk_job_start(&disk_job, FJ_JOB_DISK_FORMAT, NULL);
+        job_active = job_is_disk = true;
     } else {
         outln("ERR unknown DISK subcommand (UNLOCK|UNBLOCK|LOCK|SETPIN|STATUS|FORMAT)");
     }
@@ -688,11 +717,16 @@ static void run_secret(sec_action_t a, const char *s) {
     case SEC_UNLOCK:      do_unlock(s); break;
     case SEC_UNLOCKPUK:   do_unlock_puk(s); break;
     case SEC_DISK_UNLOCK: do_disk_unlock(s); break;
+    case SEC_DISK_FORMAT:
+        fj_disk_job_start(&disk_job, FJ_JOB_DISK_FORMAT, s);
+        job_active = job_is_disk = true;
+        break;
     default:              break;
     }
 }
 
 static void cmd_profile_list(void) {
+    if (!require_unlocked()) return;
     char buf[96];
     static fj_ctap2_cred_t creds[FJ_CTAP2_CREDS];
     fj_keys_ctap2_load(creds);
@@ -900,6 +934,11 @@ static void cmd_hmac(const char *arg,char *rest) {
 }
 
 static void cmd_reset(const char *arg) {
+    fj_msc_lock();
+    if (fj_msc_lock_pending()) {
+        outln("ERR pending disk writes; reset cancelled");
+        return;
+    }
     /* RESET BOOTSEL reboots into the ROM USB bootloader for re-flashing. */
     if (arg && strcasecmp(arg, "bootsel") == 0) {
         outln("OK resetting device to bootsel");
@@ -987,7 +1026,7 @@ static bool ssh_fingerprint(const fj_ctap2_cred_t *cred, char out[44]) {
         if (!ssh_wire_string(blob, sizeof(blob), &pos, ec_type,
                              sizeof(ec_type) - 1) ||
             !ssh_wire_string(blob, sizeof(blob), &pos, curve, sizeof(curve) - 1) ||
-            !ssh_wire_string(blob, sizeof(blob), &pos, cred->public_key + 1, 65))
+            !ssh_wire_string(blob, sizeof(blob), &pos, cred->public_key, 65))
             return false;
     } else {
         return false;
@@ -1011,6 +1050,7 @@ static bool ssh_fingerprint(const fj_ctap2_cred_t *cred, char out[44]) {
 /* CREDS LIST / CREDS DEL <hex-id> — manage the credentials in the ACTIVE
  * profile only. */
 static void cmd_creds(const char *sub, char *rest) {
+    if (!require_unlocked()) return;
     char buf[224];
     if (!sub) { outln("ERR CREDS requires subcommand (LIST|DEL)"); return; }
 
@@ -1114,7 +1154,8 @@ static void dispatch(char *cmdline) {
     } else if (strcasecmp(tok, "setpass") == 0) {
         cmd_setpass(next_token(&p));
     } else if (strcasecmp(tok, "disk") == 0) {
-        cmd_disk(next_token(&p), p);
+        char *sub = next_token(&p);
+        cmd_disk(sub, p);
     } else if (strcasecmp(tok, "profile") == 0) {
         char *sub = next_token(&p);
         if (!sub) { outln("ERR PROFILE requires subcommand"); return; }
@@ -1131,7 +1172,8 @@ static void dispatch(char *cmdline) {
         else if (strcasecmp(sub, "erase") == 0) cmd_profile_erase(next_token(&p));
         else outln("ERR unknown PROFILE subcommand");
     } else if (strcasecmp(tok, "creds") == 0) {
-        cmd_creds(next_token(&p), p);
+        char *sub = next_token(&p);
+        cmd_creds(sub, p);
     } else if (strcasecmp(tok, "timeout") == 0) {
         cmd_timeout(next_token(&p));
     } else if (strcasecmp(tok, "presence") == 0) {
@@ -1239,9 +1281,15 @@ void fj_console_task(void) {
             was_connected = true;
         }
     } else {
-        if (job_active && !job_is_disk) {
-            fj_state_job_cancel(&state_job);
-            job_active=false;
+        if (was_connected) {
+            if (job_active && !job_is_disk) fj_state_job_cancel(&state_job);
+            if (job_active && job_is_disk) fj_disk_job_cancel(&disk_job);
+            job_active = job_is_disk = false;
+            pending_secret = SEC_NONE;
+            secret_confirm_phase = last_was_cr = discard_line = false;
+            line_len = secret1_len = secret2_len = 0;
+            clear_line();
+            clear_secrets();
         }
         was_connected = false;
         return;
@@ -1268,6 +1316,15 @@ void fj_console_task(void) {
 
         if (c == '\n' && last_was_cr) { last_was_cr = false; continue; }
 
+        if (discard_line) {
+            if (c == '\r' || c == '\n') {
+                discard_line = false;
+                last_was_cr = c == '\r';
+                outln("ERR command too long");
+                out(PROMPT);
+            }
+            continue;
+        }
         if (pending_secret != SEC_NONE) {
             char *buf = secret_confirm_phase ? secret2 : secret1;
             size_t *len = secret_confirm_phase ? &secret2_len : &secret1_len;
@@ -1338,14 +1395,14 @@ void fj_console_task(void) {
             if (line_len > 0) { line_len--; echo_erase(); }
         } else if (line_len < LINE_MAX - 1) {
             last_was_cr = false;
-            echo_char(c);
+            echo_char(inline_echo(line, line_len, c));
             line[line_len++] = c;
         } else {
             last_was_cr = false;
             line_len = 0;
             clear_line();
+            discard_line = true;
             out("\r\n");
-            out(PROMPT);
         }
     }
 }

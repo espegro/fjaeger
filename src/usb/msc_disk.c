@@ -37,8 +37,10 @@
  * (0x10000000). The absolute address comes from the linker script symbol
  * (fjaeger_memmap.ld), which also ASSERTs the firmware image ends before the
  * partition, so the two boundaries stay in sync. */
+#ifndef DISK_FLASH_START
 extern const char __flash_disk_start;
-#define DISK_FLASH_START ((uint32_t)(uintptr_t)&__flash_disk_start - XIP_BASE)
+#define DISK_FLASH_START ((uint32_t)((uintptr_t)&__flash_disk_start - XIP_BASE))
+#endif
 #define DISK_FLASH_SIZE        0x00C00000u         /* 12 MiB */
 
 /* The linker enforces the same boundary with __flash_disk_start. */
@@ -125,16 +127,17 @@ static void read_raw_block(uint32_t idx, uint8_t out[DISK_BLOCK_SIZE]) {
 }
 
 /* Write a raw (clear-text) flash block without XTS. */
-static void write_raw_block(uint32_t idx, const uint8_t data[DISK_BLOCK_SIZE]) {
+static bool write_raw_block(uint32_t idx, const uint8_t data[DISK_BLOCK_SIZE]) {
     uint32_t offset = DISK_FLASH_START + idx * DISK_BLOCK_SIZE;
     uint32_t ints = save_and_disable_interrupts();
     flash_range_erase(offset, DISK_BLOCK_SIZE);
     flash_range_program(offset, data, DISK_BLOCK_SIZE);
     restore_interrupts(ints);
+    return memcmp((const void *)(XIP_BASE + offset), data, DISK_BLOCK_SIZE) == 0;
 }
 
 /* Persist the in-RAM CRC table to the reserved flash blocks. */
-static void crc_table_write(void) {
+static bool crc_table_write(void) {
     for (uint32_t tb = 0; tb < CRC_TABLE_BLOCKS; tb++) {
         if ((crc_dirty_pages & (uint8_t)(1u << tb)) == 0) continue;
         uint8_t buf[DISK_BLOCK_SIZE];
@@ -149,9 +152,10 @@ static void crc_table_write(void) {
             memcpy(buf, &magic, 4);
             memcpy(buf + 4, &count, 4);
         }
-        write_raw_block(DISK_TABLE_START_BLOCK + tb, buf);
+        if (!write_raw_block(DISK_TABLE_START_BLOCK + tb, buf)) return false;
+        crc_dirty_pages &= (uint8_t)~(1u << tb);
     }
-    crc_dirty_pages = 0;
+    return true;
 }
 
 /* Load the CRC table from flash. Returns true if a valid table was found. */
@@ -178,20 +182,6 @@ static bool crc_table_load(void) {
     crc_dirty_pages = 0;
     crc_valid = true;
     return true;
-}
-
-/* Build the CRC table by reading every data block from flash. */
-static void crc_table_build_from_disk(void) {
-    for (uint32_t i = 0; i < DISK_DATA_BLOCKS; i++) {
-        uint8_t clear[DISK_BLOCK_SIZE];
-        if (read_block_apply(i, clear)) {
-            block_crcs[i] = crc32_block(clear);
-        } else {
-            block_crcs[i] = 0;
-        }
-    }
-    crc_dirty_pages = (uint8_t)((1u << CRC_TABLE_BLOCKS) - 1u);
-    crc_valid = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -232,7 +222,7 @@ static bool wq_empty(void) {
 }
 
 static void wq_reset(void) {
-    for (unsigned i = 0; i < WRITE_QUEUE_SIZE; i++) wq[i].in_use = false;
+    fj_secure_zero(wq, sizeof(wq));
 }
 
 /* Apply any pending writes that belong to flash block 'idx' onto the
@@ -253,6 +243,7 @@ static bool wq_apply_to_block(uint32_t idx, uint8_t clear[DISK_BLOCK_SIZE]) {
 /* Read flash block 'idx' from XIP, decrypt all 8 sectors and apply any
  * pending writes for that block. Result is 4 KiB of clear text. */
 static bool read_block_apply(uint32_t idx, uint8_t clear[DISK_BLOCK_SIZE]) {
+    if (idx >= DISK_DATA_BLOCKS) return false;
     const uint8_t *raw = (const uint8_t *)(XIP_BASE + DISK_FLASH_START +
                                            idx * DISK_BLOCK_SIZE);
     for (uint32_t s = 0; s < DISK_SECTORS_PER_BLOCK; s++) {
@@ -278,6 +269,7 @@ static bool read_block_apply(uint32_t idx, uint8_t clear[DISK_BLOCK_SIZE]) {
 
 /* Encrypt and write one 4 KiB block from clear text, updating its CRC. */
 static bool write_block(uint32_t idx, const uint8_t clear[DISK_BLOCK_SIZE]) {
+    if (idx >= DISK_DATA_BLOCKS) return false;
     uint8_t enc[DISK_BLOCK_SIZE];
     for (uint32_t s = 0; s < DISK_SECTORS_PER_BLOCK; s++) {
         uint32_t lba = idx * DISK_SECTORS_PER_BLOCK + s;
@@ -289,11 +281,7 @@ static bool write_block(uint32_t idx, const uint8_t clear[DISK_BLOCK_SIZE]) {
             return false; /* failed to encrypt; leave on-flash copy intact */
         }
     }
-    uint32_t offset = DISK_FLASH_START + idx * DISK_BLOCK_SIZE;
-    uint32_t ints = save_and_disable_interrupts();
-    flash_range_erase(offset, DISK_BLOCK_SIZE);
-    flash_range_program(offset, enc, DISK_BLOCK_SIZE);
-    restore_interrupts(ints);
+    if (!write_raw_block(idx, enc)) return false;
     block_crcs[idx] = crc32_block(clear);
     uint32_t crc_byte = CRC_HEADER_SIZE + idx * sizeof(block_crcs[0]);
     crc_dirty_pages |= (uint8_t)(1u << (crc_byte / DISK_BLOCK_SIZE));
@@ -319,7 +307,10 @@ static bool flush_pending_writes(void) {
                 wq[j].in_use = false;
         }
     }
-    if (crc_dirty_pages != 0) crc_table_write();
+    if (crc_dirty_pages && !crc_table_write()) {
+        disk_io_error = true;
+        return false;
+    }
     disk_io_error = false;
     return true;
 }
@@ -359,7 +350,7 @@ static void build_clear_sector(uint32_t lba, uint8_t out[DISK_SECTOR_SIZE]) {
         out[510] = 0x55; out[511] = 0xAA;
     } else if (lba >= 1 && lba < 1u + 2u * fat_sectors) {
         /* FAT region: entries. */
-        uint32_t fat_lba = lba - 1;
+        uint32_t fat_lba = (lba - 1) % fat_sectors;
         uint32_t base_entry = (fat_lba * DISK_SECTOR_SIZE) / 2;
         if (base_entry == 0) {
             out[0] = 0xF8; out[1] = 0xFF;            /* FAT[0] media */
@@ -378,30 +369,32 @@ static void build_clear_sector(uint32_t lba, uint8_t out[DISK_SECTOR_SIZE]) {
      * the data region are all zero. */
 }
 
-/* Encrypt and write the filesystem metadata (boot sector, both FATs, root
- * directory) into the flash partition. The data region is left erased
- * (0xFF) and is written lazily on demand, so first-boot initialisation is
- * fast instead of erasing the whole 12 MiB. Also builds and writes the
- * integrity CRC table. */
-static void init_filesystem(void) {
-    uint32_t metadata_end_block = (data_lba + DISK_SECTORS_PER_BLOCK - 1) /
-                                  DISK_SECTORS_PER_BLOCK;
-    if (metadata_end_block > DISK_DATA_BLOCKS)
-        metadata_end_block = DISK_DATA_BLOCKS;
-
-    for (uint32_t idx = 0; idx < metadata_end_block; idx++) {
-        uint8_t clear[DISK_BLOCK_SIZE];
-        for (uint32_t s = 0; s < DISK_SECTORS_PER_BLOCK; s++) {
-            uint32_t lba = idx * DISK_SECTORS_PER_BLOCK + s;
-            if (lba >= DISK_TOTAL_SECTORS) break;
-            build_clear_sector(lba, clear + s * DISK_SECTOR_SIZE);
-        }
-        write_block(idx, clear);
-    }
-    /* Build CRC for every data block (metadata above + erased data). */
-    crc_table_build_from_disk();
-    crc_table_write();
+/* Rewrite and verify every block, including unused file data. Write the
+ * boot sector last and publish CRCs only from the intended plaintext. */
+static void format_begin(uint32_t *remaining) {
+    disk_ready = disk_unlocked = fs_initialised = false;
     wq_reset();
+    crc_valid = false;
+    crc_dirty_pages = (uint8_t)((1u << CRC_TABLE_BLOCKS) - 1u);
+    *remaining = DISK_DATA_BLOCKS;
+}
+
+/* Process one block per main-loop tick so USB and auto-lock stay live.
+ * No host I/O is accepted until the complete table has been verified. */
+static bool format_step(uint32_t *remaining) {
+    uint32_t idx = --*remaining;
+    uint8_t clear[DISK_BLOCK_SIZE];
+    for (uint32_t s = 0; s < DISK_SECTORS_PER_BLOCK; s++)
+        build_clear_sector(idx * DISK_SECTORS_PER_BLOCK + s, clear + s * DISK_SECTOR_SIZE);
+    if (!write_block(idx, clear) || (!idx && !crc_table_write())) {
+        fj_msc_force_lock();
+        return false;
+    }
+    if (!idx) {
+        crc_valid = fs_initialised = disk_unlocked = disk_ready = true;
+        disk_io_error = false;
+    }
+    return true;
 }
 
 /* Compute FAT16 geometry for the fixed partition size. */
@@ -447,19 +440,19 @@ static bool boot_sector_valid(void) {
 
 static bool read_sector_raw(uint32_t lba, uint8_t out[DISK_SECTOR_SIZE]) {
     uint8_t clear[DISK_BLOCK_SIZE];
-    if (!read_block_apply(block_index_for_lba(lba), clear)) return false;
+    if (lba >= DISK_TOTAL_SECTORS || !read_block_apply(block_index_for_lba(lba), clear)) return false;
     memcpy(out, clear + (lba % DISK_SECTORS_PER_BLOCK) * DISK_SECTOR_SIZE,
            DISK_SECTOR_SIZE);
     return true;
 }
 
 /* Read-modify-write one clear-text sector via the block layer. */
-static void write_sector_raw(uint32_t lba, const uint8_t in[DISK_SECTOR_SIZE]) {
+static bool write_sector_raw(uint32_t lba, const uint8_t in[DISK_SECTOR_SIZE]) {
     uint8_t clear[DISK_BLOCK_SIZE];
-    read_block_apply(block_index_for_lba(lba), clear);
+    if (lba >= DISK_TOTAL_SECTORS || !read_block_apply(block_index_for_lba(lba), clear)) return false;
     memcpy(clear + (lba % DISK_SECTORS_PER_BLOCK) * DISK_SECTOR_SIZE,
            in, DISK_SECTOR_SIZE);
-    write_block(block_index_for_lba(lba), clear);
+    return write_block(block_index_for_lba(lba), clear);
 }
 
 /* FAT 1 begins at reserved sector (LBA 1). Entry 'e' is at byte 2*e. */
@@ -469,25 +462,25 @@ static uint32_t fat1_lba(uint32_t byte_off) {
 
 static bool fat_read_entry(uint32_t e, uint16_t *val) {
     uint8_t sec[DISK_SECTOR_SIZE];
-    if (!read_sector_raw(fat1_lba(e * 2), sec)) return false;
+    if (e < 2 || e > total_clusters + 1 || !read_sector_raw(fat1_lba(e * 2), sec)) return false;
     uint32_t off = (e * 2) % DISK_SECTOR_SIZE;
     *val = (uint16_t)(sec[off] | ((uint16_t)sec[off + 1] << 8));
     return true;
 }
 
 /* Write 'val' to FAT entry 'e' in both FAT copies (mirrored). */
-static void fat_write_entry(uint32_t e, uint16_t val) {
+static bool fat_write_entry(uint32_t e, uint16_t val) {
+    if (e < 2 || e > total_clusters + 1) return false;
     uint32_t off = (e * 2) % DISK_SECTOR_SIZE;
-    uint8_t sec[DISK_SECTOR_SIZE];
-    read_sector_raw(fat1_lba(e * 2), sec);
-    sec[off] = val & 0xff;
-    sec[off + 1] = (uint8_t)((val >> 8) & 0xff);
-    write_sector_raw(fat1_lba(e * 2), sec);
-    /* FAT 2 mirror starts after FAT 1. */
-    read_sector_raw(1u + fat_sectors + (e * 2) / DISK_SECTOR_SIZE, sec);
-    sec[(e * 2) % DISK_SECTOR_SIZE] = val & 0xff;
-    sec[((e * 2) % DISK_SECTOR_SIZE) + 1] = (uint8_t)((val >> 8) & 0xff);
-    write_sector_raw(1u + fat_sectors + (e * 2) / DISK_SECTOR_SIZE, sec);
+    for (unsigned copy = 0; copy < 2; copy++) {
+        uint32_t lba = fat1_lba(e * 2) + copy * fat_sectors;
+        uint8_t sec[DISK_SECTOR_SIZE];
+        if (!read_sector_raw(lba, sec)) return false;
+        sec[off] = (uint8_t)val;
+        sec[off + 1] = (uint8_t)(val >> 8);
+        if (!write_sector_raw(lba, sec)) return false;
+    }
+    return true;
 }
 
 /* Cluster number -> data LBA (FAT16: cluster 2 starts the data region). */
@@ -515,7 +508,7 @@ static uint32_t find_free_run(uint32_t n, uint32_t start) {
 }
 
 /* Locate the root-directory entry named FJAEGER.BAK. Returns its byte offset
- * into the root directory, or -1 if not present. */
+ * into the root directory, -1 if absent, or -2 on read error. */
 static int find_backup_root_entry(void) {
     uint8_t name[8], ext[3];
     memset(name, ' ', 8);
@@ -527,7 +520,7 @@ static int find_backup_root_entry(void) {
         uint32_t byte_off = r * ROOT_ENTRY_SIZE;
         uint32_t lba = root_dir_lba + byte_off / DISK_SECTOR_SIZE;
         uint8_t sec[DISK_SECTOR_SIZE];
-        if (!read_sector_raw(lba, sec)) return -1;
+        if (!read_sector_raw(lba, sec)) return -2;
         const uint8_t *e = sec + (byte_off % DISK_SECTOR_SIZE);
         if (e[0] == 0x00) return -1;        /* end of directory */
         if (e[0] == 0xE5) continue;         /* free entry */
@@ -538,12 +531,12 @@ static int find_backup_root_entry(void) {
     return -1;
 }
 
-static void write_root_entry(uint32_t byte_off, const uint8_t entry[ROOT_ENTRY_SIZE]) {
+static bool write_root_entry(uint32_t byte_off, const uint8_t entry[ROOT_ENTRY_SIZE]) {
     uint32_t lba = root_dir_lba + byte_off / DISK_SECTOR_SIZE;
     uint8_t sec[DISK_SECTOR_SIZE];
-    read_sector_raw(lba, sec);
+    if (!read_sector_raw(lba, sec)) return false;
     memcpy(sec + (byte_off % DISK_SECTOR_SIZE), entry, ROOT_ENTRY_SIZE);
-    write_sector_raw(lba, sec);
+    return write_sector_raw(lba, sec);
 }
 
 bool fj_msc_backup_exists(void) {
@@ -554,7 +547,15 @@ bool fj_msc_backup_exists(void) {
 bool fj_msc_backup_write(const uint8_t *data, size_t len) {
     if (!disk_ready || !fs_initialised) return false;
     if (!data || len == 0 || len > FJ_MSC_BACKUP_MAX) return false;
-    flush_pending_writes();
+    if (!fj_msc_backup_delete()) return false;
+    int slot = -1;
+    for (uint32_t bo = 0; bo < ROOT_ENTRIES * ROOT_ENTRY_SIZE; bo += ROOT_ENTRY_SIZE) {
+        uint8_t sec[DISK_SECTOR_SIZE];
+        if (!read_sector_raw(root_dir_lba + bo / DISK_SECTOR_SIZE, sec)) return false;
+        uint8_t first = sec[bo % DISK_SECTOR_SIZE];
+        if (first == 0x00 || first == 0xe5) { slot = (int)bo; break; }
+    }
+    if (slot < 0) return false;   /* directory full */
 
     uint32_t clusters = (uint32_t)((len + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE);
     uint32_t first = find_free_run(clusters, 2);
@@ -576,13 +577,13 @@ bool fj_msc_backup_write(const uint8_t *data, size_t len) {
         if (n > DISK_SECTOR_SIZE) n = DISK_SECTOR_SIZE;
         memcpy(sec, data + pos, n);
         pos += n;
-        write_sector_raw(cluster_lba(c), sec);
+        if (!write_sector_raw(cluster_lba(c), sec)) return false;
     }
 
     /* Link the chain in the FAT (last cluster -> EOC). */
     for (uint32_t i = 0; i < clusters; i++) {
         uint16_t next = (i + 1 < clusters) ? (uint16_t)(first + i + 1) : FAT_EOC;
-        fat_write_entry(first + i, next);
+        if (!fat_write_entry(first + i, next)) return false;
     }
 
     /* Root directory entry. */
@@ -600,97 +601,71 @@ bool fj_msc_backup_write(const uint8_t *data, size_t len) {
     entry[30] = (uint8_t)((len >> 16) & 0xff);
     entry[31] = (uint8_t)((len >> 24) & 0xff);
 
-    /* Find a free root slot (reuse existing FJAEGER.BAK slot if any, else
-     * the first free slot). */
-    int slot = find_backup_root_entry();
-    if (slot < 0) {
-        /* scan for a free (0xE5) or end-of-dir (0x00) slot */
-        for (uint32_t r = 0; r < ROOT_ENTRIES; r++) {
-            uint32_t bo = r * ROOT_ENTRY_SIZE;
-            uint8_t sec[DISK_SECTOR_SIZE];
-            if (!read_sector_raw(root_dir_lba + bo / DISK_SECTOR_SIZE, sec)) return false;
-            const uint8_t *e = sec + (bo % DISK_SECTOR_SIZE);
-            if (e[0] == 0x00 || e[0] == 0xE5) { slot = (int)bo; break; }
-        }
-    }
-    if (slot < 0) return false;   /* directory full */
-    write_root_entry((uint32_t)slot, entry);
+    return write_root_entry((uint32_t)slot, entry) && flush_pending_writes();
+}
 
-    flush_pending_writes();
-    return true;
+#define BACKUP_CLUSTERS ((FJ_MSC_BACKUP_MAX + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE)
+typedef struct {
+    uint16_t chain[BACKUP_CLUSTERS];
+    uint32_t size, count;
+} backup_file_t;
+
+/* Validate the entire chain before reading file data or changing any sector.
+ * Exact length and an EOC at the last entry also rule out cycles. */
+static bool backup_chain(uint32_t slot, backup_file_t *file) {
+    uint8_t sec[DISK_SECTOR_SIZE];
+    if (!read_sector_raw(root_dir_lba + slot / DISK_SECTOR_SIZE, sec)) return false;
+    const uint8_t *e = sec + slot % DISK_SECTOR_SIZE;
+    if (e[11] & 0x18) return false;
+    file->size = (uint32_t)e[28] | ((uint32_t)e[29] << 8) |
+                 ((uint32_t)e[30] << 16) | ((uint32_t)e[31] << 24);
+    if (!file->size || file->size > FJ_MSC_BACKUP_MAX) return false;
+    file->count = (file->size + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
+    uint16_t c = (uint16_t)(e[26] | (e[27] << 8));
+    for (uint32_t i = 0; i < file->count; i++) {
+        if (c < 2 || c > total_clusters + 1) return false;
+        file->chain[i] = c;
+        if (!fat_read_entry(c, &c)) return false;
+    }
+    return c >= 0xfff8;
 }
 
 bool fj_msc_backup_read(uint8_t *out, size_t cap, size_t *len) {
-    if (!disk_ready || !fs_initialised) return false;
-    if (!out || !len) return false;
-    flush_pending_writes();
-
+    if (!disk_ready || !fs_initialised || !out || !len || !flush_pending_writes()) return false;
     int slot = find_backup_root_entry();
-    if (slot < 0) return false;
-
-    uint8_t sec[DISK_SECTOR_SIZE];
-    uint32_t bo = (uint32_t)slot;
-    if (!read_sector_raw(root_dir_lba + bo / DISK_SECTOR_SIZE, sec)) return false;
-    const uint8_t *e = sec + (bo % DISK_SECTOR_SIZE);
-    uint32_t size = (uint32_t)e[28] | ((uint32_t)e[29] << 8) |
-                    ((uint32_t)e[30] << 16) | ((uint32_t)e[31] << 24);
-    uint32_t first = (uint32_t)e[26] | ((uint32_t)e[27] << 8);
-    if (first < 2 || size == 0 || size > FJ_MSC_BACKUP_MAX) return false;
-    if (cap < size) return false;
-
-    uint32_t clusters = (size + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
-    uint32_t c = first;
+    backup_file_t file;
+    if (slot < 0 || !backup_chain((uint32_t)slot, &file) || cap < file.size) return false;
     size_t pos = 0;
-    for (uint32_t i = 0; i < clusters && c >= 2; i++) {
-        if (!read_sector_raw(cluster_lba(c), sec)) return false;
-        size_t n = size - pos;
-        if (n > DISK_SECTOR_SIZE) n = DISK_SECTOR_SIZE;
+    for (uint32_t i = 0; i < file.count; i++) {
+        uint8_t sec[DISK_SECTOR_SIZE];
+        if (!read_sector_raw(cluster_lba(file.chain[i]), sec)) return false;
+        size_t n = file.size - pos;
+        if (n > sizeof(sec)) n = sizeof(sec);
         memcpy(out + pos, sec, n);
         pos += n;
-        uint16_t next;
-        if (!fat_read_entry(c, &next)) return false;
-        c = next;
-        if (next == FAT_EOC) break;
     }
-    if (pos != size) return false;
-    *len = size;
+    *len = pos;
     return true;
 }
 
-bool fj_msc_backup_delete(void) {
-    if (!disk_ready || !fs_initialised) return false;
-    flush_pending_writes();
-
+/* Internal cleanup also runs after the USB volume has closed. */
+static bool delete_backup(void) {
+    if (!flush_pending_writes()) return false;
     int slot = find_backup_root_entry();
-    if (slot < 0) return true;   /* nothing to delete */
+    if (slot < 0) return slot == -1;
+    backup_file_t file;
+    if (!backup_chain((uint32_t)slot, &file)) return false;
+    const uint8_t zero[DISK_SECTOR_SIZE] = {0};
+    for (uint32_t i = 0; i < file.count; i++)
+        if (!write_sector_raw(cluster_lba(file.chain[i]), zero)) return false;
+    for (uint32_t i = 0; i < file.count; i++)
+        if (!fat_write_entry(file.chain[i], FAT_FREE)) return false;
+    const uint8_t removed[ROOT_ENTRY_SIZE] = {0xe5};
+    return write_root_entry((uint32_t)slot, removed) && flush_pending_writes();
+}
 
-    /* Read file metadata to free its clusters. */
-    uint8_t sec[DISK_SECTOR_SIZE];
-    uint32_t bo = (uint32_t)slot;
-    if (!read_sector_raw(root_dir_lba + bo / DISK_SECTOR_SIZE, sec)) return false;
-    const uint8_t *e = sec + (bo % DISK_SECTOR_SIZE);
-    uint32_t first = (uint32_t)e[26] | ((uint32_t)e[27] << 8);
-
-    /* Zero the data sectors, free the FAT chain. */
-    uint32_t c = first;
-    uint32_t guard = 0;
-    while (c >= 2 && c <= total_clusters + 1 && guard++ < 32) {
-        uint16_t next;
-        if (!fat_read_entry(c, &next)) break;
-        uint8_t zero[DISK_SECTOR_SIZE];
-        memset(zero, 0, sizeof(zero));
-        write_sector_raw(cluster_lba(c), zero);
-        fat_write_entry(c, FAT_FREE);
-        if (next == FAT_EOC) break;
-        c = next;
-    }
-
-    /* Mark the root entry free. */
-    sec[(bo % DISK_SECTOR_SIZE)] = 0xE5;
-    write_sector_raw(root_dir_lba + bo / DISK_SECTOR_SIZE, sec);
-
-    flush_pending_writes();
-    return true;
+bool fj_msc_backup_delete(void) {
+    return disk_ready && fs_initialised && delete_backup();
 }
 
 /* ------------------------------------------------------------------ */
@@ -713,19 +688,8 @@ void fj_msc_init(void) {
  * key as ciphertext XOR hash). */
 #define DISK_WRAP_AAD "Fjaeger disk key v1"
 
-/* Build or verify the filesystem using the live (unwrapped) disk key.
- *
- * On a first-time setup (no disk secret yet) the filesystem is initialized.
- * On an existing disk the filesystem metadata is verified and any integrity
- * failure is fail-closed (FJ-004): we do NOT automatically re-initialize,
- * which could destroy recoverable data. The drive is instead left in an
- * error state and the user must explicitly format it (DISK FORMAT). */
-static bool fj_msc_prepare(bool first_time) {
-    if (first_time) {
-        init_filesystem();
-        fs_initialised = true;
-        return true;
-    }
+/* Mount only a verified filesystem. Recovery requires explicit formatting. */
+static bool mount_filesystem(void) {
     if (!crc_table_load() || !boot_sector_valid()) {
         /* Corrupt filesystem. Fail closed and do not auto-format. */
         fs_initialised = false;
@@ -773,20 +737,8 @@ void fj_msc_lock(void) {
     /* Close the USB volume immediately. If flash refuses a queued write,
      * retain the disk key and queue in RAM for a later retry. */
     disk_ready = false;
-    if (disk_unlocked && !disk_lock_pending) {
-        if (!flush_pending_writes()) {
-            disk_lock_pending = true;
-            lock_retry_at = get_absolute_time() + 1000000;
-            return;
-        }
-        /* Remove any backup file so it does not linger on the (still
-         * encrypted) disk once the drive is locked. */
-        /* Backup deletion requires the volume to be marked ready internally. */
-        disk_ready = true;
-        (void)fj_msc_backup_delete();
-        disk_ready = false;
-    }
-    if (disk_unlocked && !flush_pending_writes()) {
+    if (disk_unlocked && (!flush_pending_writes() ||
+        (fs_initialised && !delete_backup()))) {
         disk_lock_pending = true;
         lock_retry_at = get_absolute_time() + 1000000;
         return;
@@ -820,11 +772,11 @@ bool fj_msc_set_pin(const char *pin) {
 bool fj_msc_format(void) {
     /* FJ-007: explicit reformat. The disk key must already be unwrapped; a
      * corrupt store is never auto-formatted, the user must act. */
-    if (!disk_unlocked || !disk_ready) return false;
-    if (!flush_pending_writes()) return false;
-    wq_reset();
-    init_filesystem();          /* rebuild boot/FAT/root + CRC table */
-    fs_initialised = true;
+    if (!disk_unlocked || disk_lock_pending || fj_state_get() != FJ_STATE_UNLOCKED) return false;
+    uint32_t remaining;
+    format_begin(&remaining);
+    while (remaining)
+        if (!format_step(&remaining)) return false;
     return true;
 }
 
@@ -974,6 +926,9 @@ void fj_disk_job_start(fj_disk_job_t *j, fj_job_kind_t kind, const char *a1) {
     j->kind = kind;
     j->result = FJ_RES_ERR;
     j->busy = true;
+    if (a1 && strlen(a1) >= sizeof(j->a1)) {
+        j->result = FJ_RES_BAD_SECRET; j->busy = false; return;
+    }
     if (a1) { strncpy(j->a1, a1, sizeof(j->a1) - 1); j->a1[sizeof(j->a1) - 1] = '\0'; }
     if (fj_state_get() != FJ_STATE_UNLOCKED || disk_lock_pending) {
         j->result = FJ_RES_BAD_SECRET;
@@ -982,6 +937,13 @@ void fj_disk_job_start(fj_disk_job_t *j, fj_job_kind_t kind, const char *a1) {
     }
 
     switch (kind) {
+    case FJ_JOB_DISK_FORMAT:
+        if (!a1 && disk_unlocked) {
+            format_begin(&j->format_remaining);
+            return;
+        }
+        /* An unmounted disk needs a fresh PIN verification. */
+        /* fall through */
     case FJ_JOB_DISK_UNLOCK: {
         if (!fj_keys_disk_secret_set()) { j->result = FJ_RES_BAD_PIN; j->busy = false; return; }
         fj_security_t sec;
@@ -999,7 +961,6 @@ void fj_disk_job_start(fj_disk_job_t *j, fj_job_kind_t kind, const char *a1) {
         j->first_time = !fj_keys_disk_secret_set();
         if (!j->first_time && !disk_unlocked) { j->result = FJ_RES_BAD_SECRET; j->busy = false; return; }
         fj_random(j->salt[0], 16);
-        if (j->first_time) fj_random(disk_key, sizeof(disk_key));
         if (!dkdf_begin(j, 0, j->a1, j->salt[0])) { j->result = FJ_RES_ERR; j->busy = false; return; }
         j->phase = 0;
         return;
@@ -1017,11 +978,19 @@ void fj_disk_job_start(fj_disk_job_t *j, fj_job_kind_t kind, const char *a1) {
 
 /* Retain only the completion status; all PIN/KDF/wrapping state is secret. */
 static void disk_job_scrub(fj_disk_job_t *j) {
+    if (j->first_time && j->result != FJ_RES_OK && !disk_unlocked)
+        fj_secure_zero(disk_key, sizeof(disk_key));
     fj_job_kind_t kind = j->kind;
     fj_job_result_t result = j->result;
     fj_secure_zero(j, sizeof(*j));
     j->kind = kind;
     j->result = result;
+}
+
+void fj_disk_job_cancel(fj_disk_job_t *j) {
+    if (j->format_remaining) fj_msc_force_lock();
+    j->result = FJ_RES_ERR;
+    disk_job_scrub(j);
 }
 
 bool fj_disk_job_step(fj_disk_job_t *j) {
@@ -1030,12 +999,21 @@ bool fj_disk_job_step(fj_disk_job_t *j) {
         return false;
     }
     if (fj_state_get() != FJ_STATE_UNLOCKED) {
+        if (j->format_remaining) fj_msc_force_lock();
         j->result = FJ_RES_BAD_SECRET;
         j->busy = false;
         disk_job_scrub(j);
         return false;
     }
+    if (j->format_remaining) {
+        bool ok = format_step(&j->format_remaining);
+        if (ok && j->format_remaining) return true;
+        j->result = ok ? FJ_RES_OK : FJ_RES_DRIVE;
+        disk_job_scrub(j);
+        return false;
+    }
     switch (j->kind) {
+    case FJ_JOB_DISK_FORMAT:
     case FJ_JOB_DISK_UNLOCK:
         if (j->phase == 0) {
             if (!dkdf_chunk_done(&j->kdf[0])) break;
@@ -1065,7 +1043,17 @@ bool fj_disk_job_step(fj_disk_job_t *j) {
             fj_state_brute_success(FJ_BRUTE_DISK);
             memcpy(disk_key, key, sizeof(disk_key));
             fj_secure_zero(key, sizeof(key));
-            if (!fj_msc_prepare(false)) { j->result = FJ_RES_ERR; j->busy = false; break; }
+            if (j->kind == FJ_JOB_DISK_FORMAT) {
+                format_begin(&j->format_remaining);
+                break;
+            }
+            if (disk_unlocked && !flush_pending_writes()) {
+                j->result = FJ_RES_DRIVE; j->busy = false; break;
+            }
+            if (!mount_filesystem()) {
+                fj_msc_force_lock();
+                j->result = FJ_RES_DRIVE; j->busy = false; break;
+            }
             disk_unlocked = true;
             disk_ready = true;
             j->result = FJ_RES_OK;
@@ -1075,6 +1063,7 @@ bool fj_disk_job_step(fj_disk_job_t *j) {
     case FJ_JOB_DISK_SETPIN:
         if (j->phase == 0) {
             if (!dkdf_chunk_done(&j->kdf[0])) break;
+            if (j->first_time) fj_random(disk_key, sizeof(disk_key));
             uint8_t enc[32], wrap[32], tag[16];
             memcpy(wrap, j->kdf[0].out, sizeof(wrap));
             fj_random(j->nonce, 12);
@@ -1084,7 +1073,10 @@ bool fj_disk_job_step(fj_disk_job_t *j) {
             fj_secure_zero(wrap, sizeof(wrap));
             if (!ok) { j->result = FJ_RES_ERR; j->busy = false; break; }
             if (!fj_keys_set_disk_secret(enc, j->salt[0], j->nonce, tag)) { j->result = FJ_RES_ERR; j->busy = false; break; }
-            if (!fj_msc_prepare(j->first_time)) { j->result = FJ_RES_ERR; j->busy = false; break; }
+            if (j->first_time) {
+                format_begin(&j->format_remaining);
+                break;
+            }
             disk_unlocked = true;
             disk_ready = true;
             j->result = FJ_RES_OK;

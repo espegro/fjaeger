@@ -63,7 +63,7 @@ void fj_cbor_neg(fj_cbor_writer *w, uint64_t magnitude) { put_head(w, 1, magnitu
 
 void fj_cbor_bstr(fj_cbor_writer *w, const uint8_t *data, size_t len) {
     put_head(w, 2, len);
-    if (w->len + len <= w->cap) {
+    if (len <= w->cap - w->len) {
         if (len) memcpy(w->buf + w->len, data, len);
         w->len += len;
     } else {
@@ -72,9 +72,12 @@ void fj_cbor_bstr(fj_cbor_writer *w, const uint8_t *data, size_t len) {
 }
 
 void fj_cbor_tstr(fj_cbor_writer *w, const char *s) {
-    size_t len = s ? strlen(s) : 0;
+    fj_cbor_tstr_len(w, s, s ? strlen(s) : 0);
+}
+
+void fj_cbor_tstr_len(fj_cbor_writer *w, const char *s, size_t len) {
     put_head(w, 3, len);
-    if (w->len + len <= w->cap) {
+    if (len <= w->cap - w->len) {
         if (len) memcpy(w->buf + w->len, s, len);
         w->len += len;
     } else {

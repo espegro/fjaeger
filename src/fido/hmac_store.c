@@ -79,6 +79,7 @@ bool fj_hmac_store_init(void) {
     if ((a->magic == HMAC_STORE_MAGIC && a->version != HMAC_STORE_VERSION) ||
         (b->magic == HMAC_STORE_MAGIC && b->version != HMAC_STORE_VERSION)) return false;
     bool av=valid(a), bv=valid(b);
+    if (av && bv && a->generation==b->generation && memcmp(a,b,sizeof(*a))) return false;
     if (av || bv) {
         unsigned selected = av && (!bv || (int32_t)(a->generation-b->generation)>0) ? 0u : 1u;
         const hmac_record_t *r=slot(selected);
@@ -112,7 +113,7 @@ static bool commit(bool erase_previous) {
     flash_range_erase(HMAC_FLASH_OFFSET+target*HMAC_SLOT_SIZE,HMAC_SLOT_SIZE);
     flash_range_program(HMAC_FLASH_OFFSET+target*HMAC_SLOT_SIZE,program_buffer,sizeof(program_buffer));
     restore_interrupts(interrupts);
-    if (!valid(slot(target))) return false;
+    if (!valid(slot(target)) || memcmp(slot(target),r,sizeof(*r))) return false;
     active=(int)target; generation=r->generation;
     return true;
 }

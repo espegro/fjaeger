@@ -823,7 +823,7 @@ static size_t get_assertion(const uint8_t *req, size_t len,
     size_t pairs = (size_t)root.val;
     uint8_t client_data_hash[FJ_HASH_LEN];
     uint8_t rp_id[64]; size_t rp_id_len = 0;
-    uint8_t allow_id[FJ_CRED_ID_LEN];
+    bool allowed[FJ_CTAP2_CREDS] = {false};
     bool have_client_hash = false, have_rp = false, have_allow = false;
 
     for (size_t i = 0; i < pairs; i++) {
@@ -851,7 +851,8 @@ static size_t get_assertion(const uint8_t *req, size_t len,
                 break;
             }
             case K_ALLOW_LIST: {
-                if (val.type != FJ_CBOR_ARRAY) goto bad_param;
+                if (val.type != FJ_CBOR_ARRAY || val.val > len) goto bad_param;
+                have_allow = val.val != 0;
                 size_t n = (size_t)val.val;
                 for (size_t j = 0; j < n; j++) {
                     fj_cbor_item entry;
@@ -867,11 +868,15 @@ static size_t get_assertion(const uint8_t *req, size_t len,
                         if (!fj_cbor_next(&r, &ev)) goto bad_param;
                         if (strcmp(key_name, "id") == 0 &&
                             ev.type == FJ_CBOR_BSTR) {
-                            size_t n2 = 0;
-                            if (fj_cbor_read_bytes(&r, &ev, allow_id,
-                                                   FJ_CRED_ID_LEN, &n2) &&
-                                n2 == FJ_CRED_ID_LEN)
-                                have_allow = true;
+                            if (ev.val != FJ_CRED_ID_LEN) {
+                                if (!fj_cbor_skip(&r, &ev)) goto bad_param;
+                                continue;
+                            }
+                            uint8_t id[FJ_CRED_ID_LEN];
+                            size_t n2;
+                            if (!fj_cbor_read_bytes(&r, &ev, id, sizeof(id), &n2)) goto bad_param;
+                            fj_ctap2_cred_t *match = find_cred_by_id_active(id);
+                            if (match) allowed[match - creds] = true;
                         } else {
                             if (!fj_cbor_skip(&r, &ev)) goto bad_param;
                         }
@@ -901,9 +906,12 @@ static size_t get_assertion(const uint8_t *req, size_t len,
     fj_ctap2_cred_t *cr = NULL;
     bool multiple = false;
     if (have_allow) {
-        cr = find_cred_by_id_active(allow_id);
-        if (cr && memcmp(cr->rp_id_hash, rp_id_hash, FJ_HASH_LEN) != 0)
-            cr = NULL;
+        for (unsigned i = 0; i < FJ_CTAP2_CREDS; i++) {
+            if (allowed[i] && memcmp(creds[i].rp_id_hash, rp_id_hash, FJ_HASH_LEN) == 0) {
+                cr = &creds[i];
+                break;
+            }
+        }
         if (!cr) return ctap_error(out, cap, ERR_NOT_ALLOWED);
     } else {
         cr = find_resident_by_rp_index(rp_id_hash, 0);
@@ -1156,33 +1164,26 @@ static bool write_credential_info(fj_cbor_writer *w, const fj_ctap2_cred_t *cr,
     return true;
 }
 
-/* Parse subCommandParams {1: rpIDHash} and copy the hash out. */
-/* Parse the credential-management subParameter map ({1: bstr}). The value is
- * the Relying-Party ID hash (32 B, for enumerating credentials) or a
- * credential ID (FJ_CRED_ID_LEN, for deleteCredential). */
-static bool parse_subparam_map(fj_cbor_reader *r, fj_cbor_item *item,
-                               uint8_t rp_hash[FJ_HASH_LEN], bool *have_rp,
-                               uint8_t cred_id[FJ_CRED_ID_LEN], bool *have_cred) {
-    if (item->type != FJ_CBOR_MAP) return false;
-    size_t pairs = (size_t)item->val;
-    for (size_t i = 0; i < pairs; i++) {
-        fj_cbor_item k, v;
-        if (!fj_cbor_next(r, &k)) return false;
-        if (!fj_cbor_next(r, &v)) return false;
-        if (k.type == FJ_CBOR_UINT && k.val == 0x01) {
-            size_t n = 0;
-            uint8_t tmp[64];
-            if (v.type != FJ_CBOR_BSTR ||
-                !fj_cbor_read_bytes(r, &v, tmp, sizeof(tmp), &n))
-                return false;
-            if (n == FJ_HASH_LEN) { memcpy(rp_hash, tmp, FJ_HASH_LEN); *have_rp = true; }
-            else if (n == FJ_CRED_ID_LEN) { memcpy(cred_id, tmp, FJ_CRED_ID_LEN); *have_cred = true; }
-            else return false;
-        } else {
-            if (!fj_cbor_skip(r, &v)) return false;
-        }
+/* Only the two supported canonical parameter maps are accepted. Keep the
+ * original encoding for pinAuth, including the descriptor's type. */
+static bool cm_params(const uint8_t *data, size_t len, unsigned cmd,
+                      uint8_t *id) {
+    static const uint8_t rp[] = {0xa1, 1, 0x58, FJ_HASH_LEN};
+    static const uint8_t cred[] = {0xa1, 2, 0xa2, 0x62, 'i', 'd', 0x40 + FJ_CRED_ID_LEN};
+    static const char type[] = "\x64" "type" "\x6a" "public-key";
+    _Static_assert(FJ_CRED_ID_LEN < 24, "short CBOR byte string required");
+    if (cmd == CM_ENUM_CREDS_BEGIN && len == sizeof(rp) + FJ_HASH_LEN &&
+        memcmp(data, rp, sizeof(rp)) == 0) {
+        memcpy(id, data + sizeof(rp), FJ_HASH_LEN);
+        return true;
     }
-    return true;
+    if (cmd == CM_DELETE_CRED && len == sizeof(cred) + FJ_CRED_ID_LEN + sizeof(type) - 1 &&
+        memcmp(data, cred, sizeof(cred)) == 0 &&
+        memcmp(data + sizeof(cred) + FJ_CRED_ID_LEN, type, sizeof(type) - 1) == 0) {
+        memcpy(id, data + sizeof(cred), FJ_CRED_ID_LEN);
+        return true;
+    }
+    return false;
 }
 
 static size_t cm_get_metadata(uint8_t *out, size_t cap) {
@@ -1221,7 +1222,7 @@ static size_t cm_enumerate_rps_begin(uint8_t *out, size_t cap) {
     fj_cbor_uint(&w, CM_RSP_RP);
     fj_cbor_map(&w, 1);
     fj_cbor_tstr(&w, "id");
-    fj_cbor_tstr(&w, (const char *)cr->rp);
+    fj_cbor_tstr_len(&w, (const char *)cr->rp, cr->rp_len);
     fj_cbor_uint(&w, CM_RSP_RP_HASH);
     fj_cbor_bstr(&w, hash, FJ_HASH_LEN);
     fj_cbor_uint(&w, CM_RSP_TOTAL_RPS);
@@ -1247,7 +1248,7 @@ static size_t cm_enumerate_rps_next(uint8_t *out, size_t cap) {
     fj_cbor_uint(&w, CM_RSP_RP);
     fj_cbor_map(&w, 1);
     fj_cbor_tstr(&w, "id");
-    fj_cbor_tstr(&w, (const char *)cr->rp);
+    fj_cbor_tstr_len(&w, (const char *)cr->rp, cr->rp_len);
     fj_cbor_uint(&w, CM_RSP_RP_HASH);
     fj_cbor_bstr(&w, hash, FJ_HASH_LEN);
     if (!fj_cbor_ok(&w)) return 0;
@@ -1295,6 +1296,8 @@ static size_t cm_enumerate_creds_next(uint8_t *out, size_t cap) {
 
 static size_t credential_management(const uint8_t *req, size_t len,
                                     uint8_t *out, size_t cap) {
+    if (fj_state_get() != FJ_STATE_UNLOCKED)
+        return ctap_error(out, cap, ERR_OPERATION_DENIED);
     fj_cbor_reader r;
     fj_cbor_reader_init(&r, req, len);
 
@@ -1307,26 +1310,26 @@ static size_t credential_management(const uint8_t *req, size_t len,
     bool have_subcmd = false;
     uint8_t pin_auth[16];
     bool have_pin_auth = false;
-    uint8_t rp_hash[FJ_HASH_LEN];
-    bool have_rp_hash = false;
-    uint8_t cred_id[FJ_CRED_ID_LEN];
-    bool have_cred_id = false;
+    uint8_t id[FJ_HASH_LEN];
+    const uint8_t *params = NULL;
+    size_t params_len = 0;
 
     for (size_t i = 0; i < pairs; i++) {
         fj_cbor_item k, v;
         if (!fj_cbor_next(&r, &k) || k.type != FJ_CBOR_UINT)
             return ctap_error(out, cap, ERR_INVALID_PARAMETER);
+        size_t start = r.pos;
         if (!fj_cbor_next(&r, &v))
             return ctap_error(out, cap, ERR_INVALID_PARAMETER);
         switch (k.val) {
             case CM_REQ_SUBCOMMAND:
-                if (v.type != FJ_CBOR_UINT) return ctap_error(out, cap, ERR_INVALID_PARAMETER);
+                if (have_subcmd || v.type != FJ_CBOR_UINT || v.val > 255) return ctap_error(out, cap, ERR_INVALID_PARAMETER);
                 subcmd = (unsigned)v.val;
                 have_subcmd = true;
                 break;
             case CM_REQ_PIN_AUTH: {
                 size_t n = 0;
-                if (v.type != FJ_CBOR_BSTR ||
+                if (have_pin_auth || v.type != FJ_CBOR_BSTR ||
                     !fj_cbor_read_bytes(&r, &v, pin_auth, sizeof(pin_auth), &n) ||
                     n != sizeof(pin_auth))
                     return ctap_error(out, cap, ERR_INVALID_PARAMETER);
@@ -1334,9 +1337,10 @@ static size_t credential_management(const uint8_t *req, size_t len,
                 break;
             }
             case CM_REQ_SUBPARAMS:
-                if (!parse_subparam_map(&r, &v, rp_hash, &have_rp_hash,
-                                        cred_id, &have_cred_id))
+                if (params || !fj_cbor_skip(&r, &v))
                     return ctap_error(out, cap, ERR_INVALID_PARAMETER);
+                params = req + start;
+                params_len = r.pos - start;
                 break;
             default:
                 if (!fj_cbor_skip(&r, &v)) return ctap_error(out, cap, ERR_INVALID_PARAMETER);
@@ -1345,6 +1349,21 @@ static size_t credential_management(const uint8_t *req, size_t len,
     }
 
     if (!have_subcmd) return ctap_error(out, cap, ERR_MISSING_PARAMETER);
+
+    if (r.pos != len) return ctap_error(out, cap, ERR_INVALID_PARAMETER);
+    if (subcmd == CM_ENUM_CREDS_BEGIN || subcmd == CM_DELETE_CRED) {
+        if (!have_pin_auth) return ctap_error(out, cap, ERR_PUAT_REQUIRED);
+        if (!params) return ctap_error(out, cap, ERR_MISSING_PARAMETER);
+        uint8_t msg[65];
+        if (params_len >= sizeof(msg) || !cm_params(params, params_len, subcmd, id))
+            return ctap_error(out, cap, ERR_INVALID_PARAMETER);
+        msg[0] = (uint8_t)subcmd;
+        memcpy(msg + 1, params, params_len);
+        if (!fj_pin_verify_auth(msg, 1 + params_len, pin_auth))
+            return ctap_error(out, cap, ERR_PIN_AUTH_INVALID);
+    } else if (params) {
+        return ctap_error(out, cap, ERR_INVALID_PARAMETER);
+    }
 
     switch (subcmd) {
         case CM_GET_METADATA: {
@@ -1364,34 +1383,13 @@ static size_t credential_management(const uint8_t *req, size_t len,
         }
         case CM_ENUM_RPS_NEXT:
             return cm_enumerate_rps_next(out, cap);
-        case CM_ENUM_CREDS_BEGIN: {
-            if (!have_pin_auth) return ctap_error(out, cap, ERR_PUAT_REQUIRED);
-            if (!have_rp_hash) return ctap_error(out, cap, ERR_MISSING_PARAMETER);
-            /* pinAuth = authenticate(pinToken, 0x04 || {1: rpIDHash}).
-             * The canonical encoding of {1: rpIDHash} is A1 01 58 20 || hash. */
-            uint8_t msg[1 + 4 + FJ_HASH_LEN];
-            msg[0] = 0x04;
-            msg[1] = 0xA1; msg[2] = 0x01; msg[3] = 0x58; msg[4] = 0x20;
-            memcpy(msg + 5, rp_hash, FJ_HASH_LEN);
-            if (!fj_pin_verify_auth(msg, sizeof(msg), pin_auth))
-                return ctap_error(out, cap, ERR_PIN_AUTH_INVALID);
-            return cm_enumerate_creds_begin(rp_hash, out, cap);
-        }
+        case CM_ENUM_CREDS_BEGIN:
+            return cm_enumerate_creds_begin(id, out, cap);
         case CM_ENUM_CREDS_NEXT:
             return cm_enumerate_creds_next(out, cap);
         case CM_DELETE_CRED: {
-            if (!have_pin_auth) return ctap_error(out, cap, ERR_PUAT_REQUIRED);
-            if (!have_cred_id) return ctap_error(out, cap, ERR_MISSING_PARAMETER);
-            /* pinAuth = authenticate(pinToken, 0x06 || {1: credentialID}).
-             * Canonical encoding of {1: credentialID} is A1 01 58 <len> || id. */
-            uint8_t msg[1 + 4 + FJ_CRED_ID_LEN];
-            msg[0] = 0x06;
-            msg[1] = 0xA1; msg[2] = 0x01; msg[3] = 0x58; msg[4] = FJ_CRED_ID_LEN;
-            memcpy(msg + 5, cred_id, FJ_CRED_ID_LEN);
-            if (!fj_pin_verify_auth(msg, sizeof(msg), pin_auth))
-                return ctap_error(out, cap, ERR_PIN_AUTH_INVALID);
             uint8_t active = (uint8_t)fj_keys_active_profile();
-            if (!fj_ctap2_delete_cred(active, cred_id))
+            if (!fj_ctap2_delete_cred(active, id))
                 return ctap_error(out, cap, ERR_NO_CREDENTIALS);
             if (cap < 1) return 0;
             out[0] = 0;
