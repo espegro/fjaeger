@@ -17,12 +17,14 @@ type transferBackup struct {
 	status         Status
 	data           []byte
 	password       string
+	targetPass     string
 }
 
 func (b *transferBackup) discard() {
 	clear(b.data)
 	b.data = nil
 	b.password = ""
+	b.targetPass = ""
 }
 
 func (a restoreAccess) mounted(p portInfo) (restoreDrive, error) {
@@ -132,7 +134,7 @@ func (a restoreAccess) cleanup(dev *Device, p portInfo, node string) error {
 	return lockTransferDevice(dev)
 }
 
-func (a restoreAccess) export(source, target *Device, from, to portInfo) (backup *transferBackup, err error) {
+func (a restoreAccess) export(source, target *Device, from, to portInfo, wipe, blank bool) (backup *transferBackup, err error) {
 	if !distinctDevices(from, to) || source == target {
 		return nil, errors.New("Select two different Fjaeger devices")
 	}
@@ -147,25 +149,36 @@ func (a restoreAccess) export(source, target *Device, from, to portInfo) (backup
 	if err != nil {
 		return nil, err
 	}
-	if err = readyForRestore(dest); err != nil {
-		return nil, fmt.Errorf("Target: %w", err)
-	}
-	if status.HMAC == "disabled" && dest.HMAC == "enabled" {
-		return nil, errors.New("Legacy source cannot replace an initialized HMAC store.")
+	if wipe {
+		if err = wipeTargetReady(dest, blank); err != nil {
+			return nil, err
+		}
+	} else {
+		if err = readyForRestore(dest); err != nil {
+			return nil, fmt.Errorf("Target: %w", err)
+		}
+		if status.HMAC == "disabled" && dest.HMAC == "enabled" {
+			return nil, errors.New("Legacy source cannot replace an initialized HMAC store.")
+		}
 	}
 	src, err := a.freshMount(from)
 	if err != nil {
 		return nil, err
 	}
-	dst, err := a.freshMount(to)
+	dst, err := a.locate(to)
+	if err == nil && !wipe {
+		dst, err = a.freshMount(to)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if src.node == dst.node || src.mount == dst.mount {
 		return nil, errors.New("Both devices map to the same drive")
 	}
-	if err = dst.requireEmptySlot(); err != nil {
-		return nil, err
+	if !wipe {
+		if err = dst.requireEmptySlot(); err != nil {
+			return nil, err
+		}
 	}
 	if err = src.requireEmptySlot(); err != nil {
 		return nil, err
@@ -174,10 +187,7 @@ func (a restoreAccess) export(source, target *Device, from, to portInfo) (backup
 	if err = a.detach(from, src); err != nil {
 		return nil, err
 	}
-	secret := make([]byte, 16)
-	rand.Read(secret)
-	pw := base64.RawURLEncoding.EncodeToString(secret)
-	clear(secret)
+	pw := temporarySecret()
 	defer func() {
 		if e := a.cleanup(source, from, src.node); e != nil {
 			err = errors.Join(err, fmt.Errorf("Check source lock and temporary file: %w", e))
@@ -212,7 +222,15 @@ func (a restoreAccess) export(source, target *Device, from, to portInfo) (backup
 	if (info.format == combined) != (status.HMAC == "enabled") {
 		return nil, errors.New("Source backup format does not match HMAC status")
 	}
-	return &transferBackup{from, to, status, data, pw}, nil
+	return &transferBackup{source: from, target: to, status: status, data: data, password: pw}, nil
+}
+
+func temporarySecret() string {
+	var secret [16]byte
+	rand.Read(secret[:])
+	pw := base64.RawURLEncoding.EncodeToString(secret[:])
+	clear(secret[:])
+	return pw
 }
 
 // Return ownership separately so a failed exclusive create never triggers

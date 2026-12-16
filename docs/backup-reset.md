@@ -31,6 +31,17 @@ first. The device locks after combined restore. Legacy backups have different
 compatibility restrictions. This workflow was tested on one development board,
 not on replacement hardware; verify recovery before relying on it.
 
+## Copying between two devices
+
+The [Linux TUI](../tui/README.md#transfer-between-two-devices-on-linux)
+can transfer directly between attached devices. Ordinary transfer keeps the
+target drive and existing PINs. [Wipe & transfer](../tui/README.md#wipe--transfer)
+also accepts a blank target. On a configured target it requires unlock,
+typed serial confirmation and a physical BOOT press before factory reset.
+It then initializes a fresh drive and new PINs. Save target files and recovery
+keys separately before choosing this option. Cancelling restore after reset
+cannot recover the old target data.
+
 ## Factory reset
 
 Before reset, copy the backup and disk files elsewhere and verify access to any

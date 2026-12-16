@@ -49,6 +49,7 @@ var sections = []section{
 		command("Save backup to drive", "BACKUP", false, fieldDef{"Backup password", true}),
 		{kind: kRestore, label: "Restore backup from drive"},
 		{kind: kTransfer, label: "Transfer between devices"},
+		{kind: kWipeTransfer, label: "Wipe & transfer (erase target)"},
 	}},
 	{title: "HMAC & LUKS", hint: "Credentials and authorization policy", items: []act{
 		command("List credentials", "HMAC LIST", false),

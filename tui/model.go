@@ -42,6 +42,7 @@ const (
 	scrSetup
 	scrRestore
 	scrTransfer
+	scrWipe
 )
 
 type fieldDef struct {
@@ -59,6 +60,7 @@ const (
 	kSetup
 	kRestore
 	kTransfer
+	kWipeTransfer
 	kProfiles
 	kCreds
 )
@@ -92,6 +94,7 @@ type model struct {
 	setup    wizard
 	restore  restoreWizard
 	transfer transferWizard
+	wipe     wipeWizard
 	drives   restoreAccess
 
 	cur                 act
@@ -289,6 +292,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateConsole(msg)
 		case scrList:
 			return m.updateList(msg)
+		case scrWipe:
+			return m.updateWipe(msg)
 		case scrTransfer:
 			return m.updateTransfer(msg)
 		case scrRestore:
@@ -305,6 +310,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, tickCmd())
 		return m, tea.Batch(cmds...)
 
+	case wipeReply:
+		return m.finishWipe(msg)
 	case transferReply:
 		return m.finishTransfer(msg)
 	case restoreReply:
@@ -349,7 +356,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusOK = false
 		return m.Update(errMsg(msg.err))
 	case statusMsg:
-		if m.screen == scrSetup || m.screen == scrRestore || m.screen == scrTransfer {
+		if m.screen == scrSetup || m.screen == scrRestore || m.screen == scrTransfer || m.screen == scrWipe {
 			return m, nil
 		}
 		first := !m.statusOK
@@ -514,7 +521,7 @@ func (m model) activate(idx int) (tea.Model, tea.Cmd) {
 	m.outputOffset = 0
 	m.menuIdx = idx
 	switch a.kind {
-	case kTransfer:
+	case kTransfer, kWipeTransfer:
 		return m.startTransfer()
 	case kRestore:
 		m.screen = scrRestore

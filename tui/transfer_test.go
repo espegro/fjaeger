@@ -12,6 +12,9 @@ import (
 )
 
 type transferPort struct {
+	blank, modern, cancelReset, failUnlock, failDisk bool
+	resets, passWrites                               int
+	targetPass                                       string
 	closingPort
 	info                                                  portInfo
 	folder                                                string
@@ -37,6 +40,33 @@ func (p *transferPort) Write(line []byte) (int, error) {
 			hmac, root, policy = "enabled", "development", p.policy
 		}
 		reply = fmt.Sprintf("state: %s\r\ndisk: %s\r\nprofiles: 2\r\nactive_profile: 1\r\npuk: set\r\nhmac: %s\r\nhmac_policy: %s\r\nhmac_root: %s\r\nhmac_credentials: 0", state[p.unlocked], state[p.disk], hmac, policy, root)
+		if (p.blank || p.targetPass != "") && !p.restored {
+			reply = strings.Replace(reply, "profiles: 2\r\nactive_profile: 1\r\npuk: set", "profiles: 1\r\nactive_profile: 0\r\npuk: unset", 1)
+		}
+		if p.modern {
+			flag := map[bool]string{false: "unset", true: "set"}
+			reply += fmt.Sprintf("\r\npassphrase: %s\r\ndisk_pin: %s\r\nctap_pin: %s", flag[!p.blank], flag[p.disk || p.restored], flag[p.pin])
+		}
+	case cmd == "FACTORY RESET YES":
+		p.resets++
+		if !p.unlocked || p.mounted || p.cancelReset {
+			reply = "ERR factory reset cancelled"
+			break
+		}
+		p.lock()
+		p.pin, p.hmac, p.blank = false, false, true
+		reply = "WARNING: deletes all keys.\r\nPress and release BOOT within 30 seconds.\r\nOK factory reset complete; device unconfigured and locked"
+	case strings.HasPrefix(cmd, "SETPASS ") && (p.blank || p.unlocked):
+		p.passWrites++
+		p.blank = false
+		p.targetPass = strings.TrimPrefix(cmd, "SETPASS ")
+		reply = "OK unlock passphrase set"
+	case cmd == "DISK SETPIN 7654" && p.unlocked && !p.failDisk:
+		p.disk = true
+		reply = "OK disk pin set"
+	case cmd == "UNLOCK "+p.targetPass && p.targetPass != "" && !p.failUnlock:
+		p.unlocked = true
+		reply = "OK unlocked"
 	case cmd == "UNLOCK "+p.info.serial:
 		p.unlocked = true
 		reply = "OK unlocked"

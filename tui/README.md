@@ -64,7 +64,7 @@ back. Press `d` to switch devices or `q` to quit from Home or a group.
 - **Encrypted drive** shows drive status and pending writes. Use `u` to unlock,
   `l` to lock, `p` to set the PIN, `b` to unblock, `f` to force lock or
   `x` to format an unlocked drive.
-- **Backup & restore** reads and writes FJAEGER.BAK on the unlocked drive.
+- **Backup & restore** manages encrypted backups, transfers and target setup.
 - **HMAC & LUKS** manages [HMAC credentials and policy](../docs/hmac-luks.md).
 - **Device settings** includes live status, auto-lock and presence. Use
   `↑/↓` to scroll through detailed status.
@@ -74,8 +74,17 @@ back. Press `d` to switch devices or `q` to quit from Home or a group.
 
 ## Transfer between two devices on Linux
 
-Connect both Fjaegers. Each needs a distinct USB serial number, a device
-passphrase and a disk PIN. Run **Guided setup** first on a blank target.
+Connect both Fjaegers with distinct USB serial numbers. Select the source
+first. It needs a device passphrase and disk PIN. Choose the mode under
+**Backup & restore** according to what should happen to the target.
+
+| Mode | Target requirements | What happens to the target |
+| --- | --- | --- |
+| Transfer between devices | Configured passphrase and disk PIN | Replaces credentials and profiles. Preserves disk files, disk PIN and existing FIDO PIN and HMAC policy. |
+| [Wipe & transfer](#wipe--transfer) | Blank or unlocked with its existing passphrase | Resets a configured target, initializes a fresh drive and sets new codes. All old target data is lost. |
+
+### Transfer between devices
+
 The wizard uses UDisks2 (`udisksctl`) to mount and unmount both FAT drives.
 Close file manager windows and save any existing `FJAEGER.BAK` elsewhere.
 Transfer stops if either drive contains a backup.
@@ -106,6 +115,51 @@ Test the restored credentials with the original disconnected. After cancellation
 or failure check both lock states. If cleanup failed, close any open files,
 unmount the affected drive and lock the device to remove its temporary backup.
 Keep it powered until pending writes finish.
+
+### Wipe & transfer
+
+**Save any target files, backups and independent recovery keys elsewhere
+first.** The target loses all profiles, credentials, passphrase, PUK, PINs,
+HMAC data, settings and disk contents, including any target `FJAEGER.BAK`.
+Firmware and OTP remain. See [factory reset](../docs/backup-reset.md#factory-reset).
+Leave the devices connected and powered throughout. Close windows and files
+on both drives. Linux needs `udisksctl`.
+
+1. Choose **Wipe & transfer (erase target)** on the source and select the
+   target by USB serial number. Unlock the source and its disk. A configured
+   target must be unlocked with its existing passphrase. Its old disk PIN
+   is unnecessary. If older firmware cannot report whether a passphrase
+   exists, choose `b` only for a known blank device or `u` to unlock it.
+2. Press `y` to export the source. The TUI checks the encrypted backup
+   format, keeps the encrypted copy in memory and locks the source before
+   offering to erase the target. An existing source backup stops export.
+3. Enter and confirm the target's permanent passphrase (8–55 bytes),
+   disk PIN and FIDO PIN (4–32 bytes each). Spaces are unsupported.
+   On the serial confirmation screen, use `Ctrl+R` in private to reveal
+   and securely record the random temporary passphrase in case the device
+   loses power during initial setup. Press `Ctrl+R` again to hide it.
+4. Check both serial numbers. Type the **target serial number** manually and
+   press Enter. A blank target skips reset. For a configured target, press
+   and release **BOOT on the target** when prompted within 30 seconds.
+   This reset cannot be undone. The TUI checks the reset result, uses the
+   temporary passphrase for the first unlock, then immediately installs your
+   chosen passphrase. Initializing the drive can take several minutes.
+5. For a combined backup, approve HMAC initialization with a separate BOOT
+   press. The new target starts with PIN + BOOT. Compare its policy with
+   the source before using LUKS. A legacy backup leaves HMAC disabled,
+   even if HMAC was enabled before the reset.
+6. Enter and confirm a new recovery PUK (at least 8 bytes, up to 63 bytes
+   together with the passphrase). Press `y` to copy, verify and restore the
+   source keys. Test login with only the target connected before retiring
+   the source.
+
+**If interrupted**, check the target's status. Reset and completed setup
+steps persist even if you cancel the final restore. If setup stopped during
+the first unlock, `Ctrl+R` on that error screen can reveal the temporary
+passphrase before you exit. After the new passphrase has been saved, use
+it and discard the temporary one. Avoid repeated guesses. When the target
+is already configured, you can retry with ordinary transfer. The source
+retains its keys throughout.
 
 ## Guided restore on Linux
 

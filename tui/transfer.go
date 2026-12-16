@@ -13,6 +13,7 @@ type transferStep int
 
 const (
 	transferPick transferStep = iota
+	transferUnknown
 	transferPass
 	transferDisk
 	transferReady
@@ -26,6 +27,7 @@ type transferWizard struct {
 	target         *Device
 	step           transferStep
 	busy, source   bool
+	wipe, blank    bool
 	input, problem string
 }
 
@@ -51,11 +53,12 @@ func transferTargets(source portInfo, ports []portInfo) []portInfo {
 
 func (m model) startTransfer() (tea.Model, tea.Cmd) {
 	m.screen = scrTransfer
-	m.transfer = transferWizard{busy: true}
+	wipe := m.cur.kind == kWipeTransfer
+	m.transfer = transferWizard{busy: true, wipe: wipe}
 	source := m.port
 	return m, m.deviceCmd(func() tea.Msg {
 		scan := scanPorts()
-		return transferReply{wizard: transferWizard{targets: transferTargets(source, scan.ports)}, err: scan.err}
+		return transferReply{wizard: transferWizard{targets: transferTargets(source, scan.ports), wipe: wipe}, err: scan.err}
 	})
 }
 
@@ -103,6 +106,14 @@ func (m model) updateTransfer(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				t.target = c.device
 				return t.check(src)
 			})
+		}
+	case transferUnknown:
+		switch k.String() {
+		case "b":
+			m.transfer.blank = true
+			m.transfer.step = transferReady
+		case "u":
+			m.transfer.step = transferPass
 		}
 	case transferPass, transferDisk:
 		switch k.Type {
@@ -155,7 +166,7 @@ func (m model) updateTransfer(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.transfer.busy = true
 			src, from, to := m.device, m.port, t.targets[t.index]
 			return m, m.deviceCmd(func() tea.Msg {
-				b, err := m.driveAccess().export(src, t.target, from, to)
+				b, err := m.driveAccess().export(src, t.target, from, to, t.wipe, t.blank)
 				return transferReply{wizard: t, backup: b, err: err}
 			})
 		}
@@ -173,6 +184,22 @@ func (t transferWizard) check(src *Device) transferReply {
 		s, err := restoreStatus(dev)
 		if err != nil {
 			return transferReply{wizard: t, err: fmt.Errorf("%s: %w", name, err)}
+		}
+		if !t.source && t.wipe {
+			switch {
+			case s.FlushPending || s.PassBlocked:
+				return transferReply{wizard: t, err: errors.New("Check target lockout and pending writes before reset.")}
+			case s.State == "unlocked":
+				t.step = transferReady
+			case blankTarget(s) && s.Passphrase == "unset":
+				t.blank = true
+				t.step = transferReady
+			case blankTarget(s) && s.Passphrase == "":
+				t.step = transferUnknown
+			default:
+				t.step = transferPass
+			}
+			return transferReply{wizard: t}
 		}
 		switch {
 		case s.FlushPending || s.PassBlocked || s.DiskBlocked:
@@ -212,13 +239,22 @@ func (m model) finishTransfer(r transferReply) (tea.Model, tea.Cmd) {
 	m.device.Disconnect()
 	target := model{width: m.width, height: m.height, screen: scrRestore, section: m.section, menuIdx: m.menuIdx,
 		drives: m.drives, device: r.wizard.target, port: r.backup.target, cur: m.cur, restore: restoreWizard{transfer: r.backup}}
+	if r.wizard.wipe {
+		target.screen = scrWipe
+		target.wipe = wipeWizard{blank: r.wizard.blank, temporary: temporarySecret()}
+		return target, nil
+	}
 	return target.runRestore(restoreCheck)
 }
 
 func (m model) viewTransfer() string {
 	t := m.transfer
 	var b strings.Builder
-	b.WriteString(headerBar(m) + "\n\n" + titleStyle.Render("Backup & restore  /  Transfer between devices") + "\n\n")
+	title := "Transfer between devices"
+	if t.wipe {
+		title = "Wipe & transfer (erase target)"
+	}
+	b.WriteString(headerBar(m) + "\n\n" + titleStyle.Render("Backup & restore  /  "+title) + "\n\n")
 	fmt.Fprintf(&b, "  Source   %s\n", m.port.label())
 	if t.step != transferPick && len(t.targets) > 0 {
 		fmt.Fprintf(&b, "  Target   %s\n", t.targets[t.index].label())
@@ -251,8 +287,15 @@ func (m model) viewTransfer() string {
 				b.WriteString("    " + p.label() + "\n")
 			}
 		}
-		b.WriteString("\nBoth devices need a passphrase and disk PIN. For a blank target,\nuse Guided setup first. To change source, go back and press d.\n")
+		if t.wipe {
+			b.WriteString(errStyle.Render("\nThis mode erases the target, including disk files and backups.") + "\nBlank targets skip factory reset. The source stays intact.\n")
+		} else {
+			b.WriteString("\nBoth devices need a passphrase and disk PIN. For a blank target,\nchoose Wipe & transfer. To change source, go back and press d.\n")
+		}
 		help = "↑/↓ choose · Enter connect · r rescan · Esc back"
+	case transferUnknown:
+		b.WriteString("This firmware cannot confirm whether the target has a passphrase.\nChoose blank only for a new or already reset target.\n")
+		help = "b blank target · u unlock configured target · Esc cancel"
 	case transferPass, transferDisk:
 		label, what := "Target", "passphrase"
 		if t.source {
@@ -265,6 +308,16 @@ func (m model) viewTransfer() string {
 		b.WriteString("\nCancelling leaves devices in their current lock state.\n")
 		help = "Enter unlock · Esc cancel"
 	case transferReady:
+		if t.wipe {
+			b.WriteString("Create an encrypted backup and lock the source?\nClose files on both drives. Save existing backups elsewhere first.\n")
+			if t.blank {
+				b.WriteString("The target will be set up without factory reset.\n")
+			} else {
+				b.WriteString(errStyle.Render("Target reset requires a separate serial number and BOOT confirmation.") + "\n")
+			}
+			help = "y export source · n/Esc cancel"
+			break
+		}
 		b.WriteString("Create an encrypted backup and lock the source?\n\nClose files and windows on both drives. Existing backups stop transfer.\nOnly profiles, credentials and configured HMAC keys are copied.\nThe target keeps its FIDO PIN, drive, disk PIN and HMAC policy.\nYou will confirm replacement separately. Cancel leaves devices unlocked.\n")
 		help = "y create backup · n/Esc cancel"
 	case transferError:

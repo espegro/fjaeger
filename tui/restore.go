@@ -327,6 +327,10 @@ func (m model) finishRestore(r restoreReply) (tea.Model, tea.Cmd) {
 		} else if r.step == restoreSecrets {
 			m.restore.field = 1
 			m.restore.values[0] = b.password
+			if b.targetPass != "" {
+				m.restore.field = 3
+				m.restore.values[1] = b.targetPass
+			}
 		}
 	}
 	if r.status.State == "locked" || r.status.State == "unlocked" {
@@ -495,7 +499,11 @@ func (m model) viewRestore() string {
 		} else {
 			label = restoreFields[w.field]
 			if w.transfer != nil {
-				fmt.Fprintf(&b, "Choose target secrets. No spaces, 8+ bytes each, %d bytes total.\n", 85-len(w.transfer.password))
+				if w.transfer.targetPass != "" {
+					fmt.Fprintf(&b, "Target passphrase already set. Choose a PUK of 8–%d bytes, no spaces.\n", 85-len(w.transfer.password)-len(w.transfer.targetPass))
+				} else {
+					fmt.Fprintf(&b, "Choose target secrets. No spaces, 8+ bytes each, %d bytes total.\n", 85-len(w.transfer.password))
+				}
 			} else {
 				b.WriteString("8–64 bytes each, no spaces · 85 bytes total for all three secrets\n")
 			}
