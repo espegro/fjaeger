@@ -65,6 +65,18 @@ func TestProfileActionsBuild(t *testing.T) {
 	}
 }
 
+func TestEnterSelectsProfile(t *testing.T) {
+	m := model{screen: scrList, listKind: listProfiles,
+		listProfiles: []Profile{{ID: 3, Name: "x"}}}
+	next, cmd := m.updateList(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil || next.(model).screen != scrList {
+		t.Fatal("Enter should select the profile and keep the profile list open")
+	}
+	if id, ok := next.(model).selectedProfileID(); !ok || id != "3" {
+		t.Fatal("Enter should select the highlighted profile")
+	}
+}
+
 func TestListInputFlow(t *testing.T) {
 	m := model{screen: scrList, listKind: listProfiles}
 	m2, _ := m.updateList(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})

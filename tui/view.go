@@ -343,12 +343,12 @@ func (m model) viewList() string {
 	if m.listConfirm {
 		b.WriteString("\n  " + errStyle.Render("Confirm? ") + selStyle.Render("(y/N)") + "  " + dimStyle.Render(m.listCmd) + "\n")
 	}
-	help := "↑/↓ move · Enter/Esc back"
+	help := "↑/↓ move · Esc back"
 	switch m.listKind {
 	case listProfiles:
-		help += " · s select · e rename · n create · x erase · r refresh"
+		help = "↑/↓ move · Enter select · s select · Esc back · e rename · n create · x erase · r refresh"
 	case listCreds:
-		help += " · x delete · r refresh"
+		help += " · Enter back · x delete · r refresh"
 	}
 	b.WriteString("\n" + tip(help))
 	return headerBar(m) + "\n\n" + b.String()

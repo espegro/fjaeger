@@ -739,7 +739,15 @@ func (m model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyCtrlC:
 		return m, tea.Quit
-	case tea.KeyEsc, tea.KeyEnter:
+	case tea.KeyEsc:
+		m.screen = scrMain
+		return m, nil
+	case tea.KeyEnter:
+		if m.listKind == listProfiles {
+			if id, ok := m.selectedProfileID(); ok {
+				return m, m.execAndRefresh("PROFILE SELECT "+id, listProfiles)
+			}
+		}
 		m.screen = scrMain
 		return m, nil
 	case tea.KeyUp:
