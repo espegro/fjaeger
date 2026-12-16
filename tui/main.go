@@ -23,7 +23,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	m := model{}
+	m := model{scanning: true}
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)

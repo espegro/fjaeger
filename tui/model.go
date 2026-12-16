@@ -8,7 +8,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"go.bug.st/serial"
 )
 
 // ---------------------------------------------------------------- messages
@@ -18,7 +17,6 @@ type statusMsg Status
 type resultMsg string
 type consoleResultMsg string
 type errMsg error
-type connMsg *Device
 type listProfilesMsg []Profile
 type listCredsMsg []Cred
 type diskMsg Status
@@ -111,12 +109,14 @@ var menu = []act{
 type model struct {
 	width, height int
 
-	device   *Device
-	portPath string
-	status   Status
-	statusOK bool
+	device     *Device
+	port       portInfo
+	connecting bool
+	scanning   bool
+	status     Status
+	statusOK   bool
 
-	ports   []string
+	ports   []portInfo
 	portIdx int
 	manual  string
 
@@ -175,13 +175,13 @@ func tickCmd() tea.Cmd {
 }
 
 func rescanCmd() tea.Cmd {
-	return func() tea.Msg { p, _ := serial.GetPortsList(); return p }
+	return func() tea.Msg { return scanPorts() }
 }
 
 // ---------------------------------------------------------------- commands
 
 func (m model) fetchStatus() tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return nil
 		}
@@ -190,11 +190,11 @@ func (m model) fetchStatus() tea.Cmd {
 			return errMsg(err)
 		}
 		return statusMsg(ParseStatus(r))
-	}
+	})
 }
 
 func (m model) execCommand(cmd string) tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return errMsg(errors.New("not connected"))
 		}
@@ -203,11 +203,11 @@ func (m model) execCommand(cmd string) tea.Cmd {
 			return errMsg(err)
 		}
 		return resultMsg(r)
-	}
+	})
 }
 
 func (m model) consoleSend(line string) tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return errMsg(errors.New("not connected"))
 		}
@@ -216,17 +216,17 @@ func (m model) consoleSend(line string) tea.Cmd {
 			return errMsg(err)
 		}
 		return consoleResultMsg(r)
-	}
+	})
 }
 
 func (m model) resetDevice(cmd string) tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil {
 			return errMsg(errors.New("not connected"))
 		}
 		_ = m.device.Reset(cmd)
 		return resultMsg("device rebooted")
-	}
+	})
 }
 
 func (m model) listCommand() string {
@@ -237,7 +237,7 @@ func (m model) listCommand() string {
 }
 
 func (m model) fetchProfiles() tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return errMsg(errors.New("not connected"))
 		}
@@ -246,11 +246,11 @@ func (m model) fetchProfiles() tea.Cmd {
 			return errMsg(err)
 		}
 		return listProfilesMsg(ParseProfiles(r))
-	}
+	})
 }
 
 func (m model) fetchCreds() tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return errMsg(errors.New("not connected"))
 		}
@@ -259,13 +259,13 @@ func (m model) fetchCreds() tea.Cmd {
 			return errMsg(err)
 		}
 		return listCredsMsg(ParseCreds(r))
-	}
+	})
 }
 
 // execAndRefresh runs a mutating command, then reloads the list and returns
 // its parsed contents, so the list stays current in one serial transaction.
 func (m model) execAndRefresh(command string, kind listKind) tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return errMsg(errors.New("not connected"))
 		}
@@ -282,7 +282,7 @@ func (m model) execAndRefresh(command string, kind listKind) tea.Cmd {
 		default:
 			return listCredsMsg(ParseCreds(r))
 		}
-	}
+	})
 }
 
 // listLen returns the number of rows in the active list.
@@ -294,7 +294,7 @@ func (m model) listLen() int {
 }
 
 func (m model) fetchDisk() tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return errMsg(errors.New("not connected"))
 		}
@@ -303,13 +303,13 @@ func (m model) fetchDisk() tea.Cmd {
 			return errMsg(err)
 		}
 		return diskMsg(ParseStatus(r))
-	}
+	})
 }
 
 // execAndRefreshDisk runs a disk command then reloads DISK STATUS, staying on
 // the disk screen with the updated state in one serial transaction.
 func (m model) execAndRefreshDisk(command string) tea.Cmd {
-	return func() tea.Msg {
+	return m.deviceCmd(func() tea.Msg {
 		if m.device == nil || !m.device.Connected() {
 			return errMsg(errors.New("not connected"))
 		}
@@ -321,12 +321,18 @@ func (m model) execAndRefreshDisk(command string) tea.Cmd {
 			return errMsg(err)
 		}
 		return diskMsg(ParseStatus(r))
-	}
+	})
 }
 
 // ---------------------------------------------------------------- Update
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if reply, ok := msg.(deviceReply); ok {
+		if reply.device != m.device || m.device == nil {
+			return m, nil
+		}
+		msg = reply.msg
+	}
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
@@ -375,15 +381,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.listConfirm = false
 		return m, nil
 
-	case []string:
-		m.ports = msg
-		if m.portIdx >= len(m.ports) {
-			m.portIdx = 0
+	case scanMsg:
+		if m.screen == scrConnect && !m.connecting {
+			m.scanning = false
+			m.applyScan(msg)
 		}
 		return m, nil
 
 	case connMsg:
-		m.device = msg
+		m.connecting = false
+		m.err = msg.err
+		if msg.err != nil {
+			return m, nil
+		}
+		m.device, m.port = msg.device, msg.port
 		m.statusOK = false
 		m.screen = scrMain
 		return m, m.fetchStatus()
@@ -402,12 +413,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.output = string(msg)
 		m.err = nil
 		if m.resetAfter {
-			m.resetAfter = false
-			m.device.Disconnect()
-			m.device = nil
-			m.statusOK = false
-			m.screen = scrConnect
-			return m, nil
+			return m.switchDevice()
 		}
 		m.screen = scrShow
 		m.live = false
@@ -441,6 +447,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // ---------------------------------------------------------------- connect
 
 func (m model) updateConnect(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if (m.connecting || m.scanning) && msg.Type != tea.KeyCtrlC && msg.Type != tea.KeyEsc {
+		return m, nil
+	}
 	switch msg.Type {
 	case tea.KeyCtrlC:
 		return m, tea.Quit
@@ -459,27 +468,23 @@ func (m model) updateConnect(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.manual = m.manual[:len(m.manual)-1]
 		}
 	case tea.KeyEnter:
-		path := ""
+		selected := portInfo{path: strings.TrimSpace(m.manual)}
 		if len(m.ports) > 0 {
-			path = m.ports[m.portIdx]
-		} else if strings.TrimSpace(m.manual) != "" {
-			path = strings.TrimSpace(m.manual)
+			selected = m.ports[m.portIdx]
 		}
-		if path == "" {
+		if selected.path == "" {
 			return m, nil
 		}
-		return m, func() tea.Msg {
-			dev, err := Connect(path, defaultBaud)
-			if err != nil {
-				return errMsg(err)
-			}
-			cm := connMsg(dev)
-			return cm
-		}
+		m.connecting, m.err = true, nil
+		return m, connectPort(selected)
+	case tea.KeyCtrlR:
+		m.scanning = true
+		return m, rescanCmd()
 	case tea.KeyRunes:
 		if len(m.ports) > 0 {
 			for _, r := range msg.Runes {
 				if r == 'r' || r == 'R' {
+					m.scanning = true
 					return m, rescanCmd()
 				}
 				if r == 'q' || r == 'Q' {
@@ -513,6 +518,13 @@ func (m model) updateMain(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.moveMenu(1)
 	case tea.KeyEnter:
 		return m.activate(m.menuIdx)
+	case tea.KeyRunes:
+		switch strings.ToLower(string(msg.Runes)) {
+		case "d":
+			return m.switchDevice()
+		case "q":
+			return m, tea.Quit
+		}
 	}
 	return m, nil
 }
@@ -939,12 +951,17 @@ func itoaN(n int) string {
 
 func (m model) connLine() string {
 	if m.device != nil {
-		extra := ""
-		if m.statusOK {
-			extra = fmt.Sprintf(" · %s · drive %s · profile %s",
-				m.status.State, m.status.Disk, itoaN(m.status.Profile))
+		id := m.port.path
+		if m.port.serial != "" {
+			id = m.port.serial + " · " + id
 		}
-		return okStyle.Render("connected") + dimStyle.Render(m.portPath) + dimStyle.Render(extra)
+		if m.statusOK {
+			details := fmt.Sprintf(" · %s · drive %s · profile %s", m.status.State, m.status.Disk, itoaN(m.status.Profile))
+			if lipgloss.Width(" Fjaeger TUI   |  connected · "+id+details) <= m.width {
+				id += details
+			}
+		}
+		return okStyle.Render("connected") + dimStyle.Render(" · "+id)
 	}
 	return errStyle.Render("disconnected")
 }

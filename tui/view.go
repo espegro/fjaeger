@@ -33,14 +33,15 @@ func tip(s string) string   { return dimStyle.Render(s) }
 
 func (m model) viewConnect() string {
 	var body strings.Builder
-	body.WriteString("Pick a serial port.\n\n")
+	if m.scanning {
+		return headerBar(m) + "\n\nScanning serial ports…"
+	}
+	body.WriteString("Select a device.\n\n")
 	if len(m.ports) > 0 {
-		start := 0
-		if m.portIdx > m.height-8 {
-			start = m.portIdx - (m.height - 8)
-		}
-		for i := start; i < len(m.ports) && i < start+(m.height-7); i++ {
-			line := m.ports[i]
+		visible := max(1, m.height-9)
+		start := max(0, m.portIdx-visible+1)
+		for i := start; i < len(m.ports) && i < start+visible; i++ {
+			line := m.ports[i].label()
 			if i == m.portIdx {
 				body.WriteString("  " + selStyle.Render("▸ "+line) + "\n")
 			} else {
@@ -51,7 +52,12 @@ func (m model) viewConnect() string {
 	} else {
 		body.WriteString("No serial ports found — type a device path to open:\n\n")
 		body.WriteString("  " + selStyle.Render("▸ "+m.manual+"▌") + "\n\n")
-		body.WriteString(tip("type the path, e.g. /dev/ttyACM0 · Enter connect · Esc quit"))
+		body.WriteString(tip("Enter connect · Ctrl+R rescan · Esc quit"))
+	}
+	if m.connecting {
+		body.WriteString("\n" + tip("Connecting…"))
+	} else if m.err != nil {
+		body.WriteString("\n" + errStyle.Render(m.err.Error()))
 	}
 	return headerBar(m) + "\n\n" + body.String()
 }
@@ -99,7 +105,7 @@ func (m model) viewMain() string {
 		}
 		body.WriteString(line + "\n")
 	}
-	body.WriteString("\n" + tip("↑/↓ move · Enter select · q quit"))
+	body.WriteString("\n" + tip("↑/↓ move · Enter select · d switch device · q quit"))
 	return headerBar(m) + "\n\n" + body.String()
 }
 

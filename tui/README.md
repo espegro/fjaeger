@@ -18,8 +18,15 @@ no runtime dependencies beyond glibc.
 
 ## Usage
 
-- **Interactive:** `./fjaeger-tui`. Pick a serial port (`↑/↓`, `Enter`), then
-  navigate the menu. Secrets (passphrase, PIN, PUK, disk PIN) are entered in
+- Run `./fjaeger-tui` and select a device with `↑/↓` and `Enter`. Fjaeger
+  devices appear first, with their USB serial numbers and port paths.
+  Press `r` to rescan, or `Ctrl+R` when the list is empty. If USB details
+  are unavailable, select by port path.
+- Press `d` in the main menu to close the current connection and pick another
+  device. The header shows the active serial number and port. Switching clears
+  the previous session from the TUI and leaves the device's lock state unchanged.
+  Use **Lock device** before switching if needed.
+- Secrets (passphrase, PIN, PUK, disk PIN) are entered in
   masked fields. Destructive actions ask for confirmation (`y/N`).
 - **Script / single command:** `./fjaeger-tui /dev/ttyACM0 PROFILE LIST`
   prints the raw reply. Useful for automation and quick checks.
