@@ -8,27 +8,28 @@ import (
 
 // Status is the parsed form of the STATUS reply.
 type Status struct {
-	Version      string
-	State        string // "unlocked" | "locked"
-	Disk         string // "unlocked" | "locked"
-	PassBlocked  bool
-	PassFail     int
-	PinBlocked   bool
-	PinFail      int
-	DiskBlocked  bool
-	PUKFail      int
-	DiskFail     int
-	FlushPending bool
-	PUK          string
-	Presence     string
-	HMAC         string
-	HMACPolicy   string
-	HMACRoot     string
-	HMACArmed    string
-	HMACCreds    string
-	Profile      int
-	Profiles     int
-	Timeout      int
+	Version                      string
+	State                        string // "unlocked" | "locked"
+	Disk                         string // "unlocked" | "locked"
+	Passphrase, CTAPPIN, DiskPIN string
+	PassBlocked                  bool
+	PassFail                     int
+	PinBlocked                   bool
+	PinFail                      int
+	DiskBlocked                  bool
+	PUKFail                      int
+	DiskFail                     int
+	FlushPending                 bool
+	PUK                          string
+	Presence                     string
+	HMAC                         string
+	HMACPolicy                   string
+	HMACRoot                     string
+	HMACArmed                    string
+	HMACCreds                    string
+	Profile                      int
+	Profiles                     int
+	Timeout                      int
 }
 
 // ParseStatus turns a STATUS reply into a Status struct.
@@ -46,6 +47,7 @@ func ParseStatus(reply string) Status {
 	s.Version = vals["version"]
 	s.State = vals["state"]
 	s.Disk = vals["disk"]
+	s.Passphrase, s.CTAPPIN, s.DiskPIN = vals["passphrase"], vals["ctap_pin"], vals["disk_pin"]
 	s.PassBlocked = vals["pass_blocked"] == "yes"
 	s.PassFail = atoi(vals["pass_fail"])
 	s.PinBlocked = vals["ctap_pin_blocked"] == "yes"

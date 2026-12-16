@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 const versionNote = "Fjaeger terminal controller"
@@ -22,8 +22,8 @@ func (m model) View() string {
 		return m.viewConsole()
 	case scrList:
 		return m.viewList()
-	case scrDisk:
-		return m.viewDisk()
+	case scrSetup:
+		return m.viewSetup()
 	}
 	return ""
 }
@@ -63,50 +63,74 @@ func (m model) viewConnect() string {
 }
 
 func (m model) viewMain() string {
-	var body strings.Builder
-	body.WriteString(m.viewOverview())
-	body.WriteString("\nCommands\n")
-	body.WriteString(strings.Repeat("─", m.widthAtLeast(40)) + "\n")
-
-	// Keep the selected command visible on terminals shorter than the menu.
-	visible := m.height - 14
-	if visible < 1 {
-		visible = len(menu)
+	var b strings.Builder
+	root := m.section == 0
+	title, n := "Home", len(sections)
+	var group section
+	if !root {
+		group = sections[m.section-1]
+		title = "Home  /  " + group.title
+		n = len(group.items)
 	}
-	start := 0
-	if m.menuIdx >= visible {
-		start = m.menuIdx - visible + 1
+	if !root && m.statusOK {
+		s := m.status
+		fmt.Fprintf(&b, "  Device %s · Drive %s\n", colorState(s.State), colorState(s.Disk))
+		switch group.title {
+		case "Access & setup":
+			fmt.Fprintf(&b, "  Passphrase %s · PUK %s · FIDO PIN %s\n", statusOrUnknown(s.Passphrase), statusOrUnknown(s.PUK), statusOrUnknown(s.CTAPPIN))
+		case "Encrypted drive":
+			fmt.Fprintf(&b, "  Disk PIN %s · failures %s · blocked %s\n", statusOrUnknown(s.DiskPIN), countText(s.DiskFail), yesNoUnknown(s.DiskBlocked, s.DiskFail))
+			if s.FlushPending {
+				b.WriteString(errStyle.Render("  Pending writes — keep device powered") + "\n")
+			}
+		case "Profiles & keys":
+			fmt.Fprintf(&b, "  Active profile %s · %s profiles\n", itoaN(s.Profile), itoaN(s.Profiles))
+		case "HMAC & LUKS":
+			fmt.Fprintf(&b, "  HMAC %s · policy %s · armed %s\n", statusOrUnknown(s.HMAC), statusOrUnknown(s.HMACPolicy), statusOrUnknown(s.HMACArmed))
+		case "Device settings":
+			fmt.Fprintf(&b, "  Auto-lock %s · presence %s\n", timeoutText(s.Timeout), statusOrUnknown(s.Presence))
+		case "Backup & restore":
+			b.WriteString("  File on encrypted drive · FJAEGER.BAK\n")
+		case "Maintenance":
+			fmt.Fprintf(&b, "  Firmware %s\n", statusOrUnknown(s.Version))
+		}
+		b.WriteByte('\n')
+	} else if m.height == 0 || m.height >= 19 {
+		b.WriteString(m.viewOverview() + "\n")
 	}
-	end := start + visible
-	if end > len(menu) {
-		end = len(menu)
+	b.WriteString(titleStyle.Render(title) + "\n")
+	b.WriteString(dimStyle.Render(strings.Repeat("─", min(76, max(16, m.width-2)))) + "\n")
+	visible := max(1, m.height-5-strings.Count(b.String(), "\n"))
+	if m.height == 0 {
+		visible = n
 	}
-	for i := start; i < end; i++ {
-		a := menu[i]
-		line := ""
-		if a.kind == kSep {
-			line = " " + dimStyle.Render(strings.Repeat("·", 6))
+	start := max(0, m.menuIdx-visible+1)
+	for i := start; i < min(n, start+visible); i++ {
+		var label string
+		if root {
+			label = fmt.Sprintf("%-19s ›", sections[i].title)
+			if m.width >= 72 {
+				label += "  " + sections[i].hint
+			}
 		} else {
-			mark := "  "
-			if i == m.menuIdx {
-				mark = "▸ "
-			}
-			txt := a.label
-			if m.connectedAs() {
-				txt = mark + txt
-			} else {
-				txt = mark + txt
-			}
-			if i == m.menuIdx {
-				line = "  " + selStyle.Render(mark+txt)
-			} else {
-				line = "  " + mark + txt
+			label = group.items[i].label
+			if group.keys != "" {
+				label = fmt.Sprintf("[%c]  %s", group.keys[i], label)
 			}
 		}
-		body.WriteString(line + "\n")
+		if i == m.menuIdx {
+			b.WriteString(selStyle.Render("  ▸ " + label + "  "))
+		} else {
+			b.WriteString("    " + label)
+		}
+		b.WriteByte('\n')
 	}
-	body.WriteString("\n" + tip("↑/↓ move · Enter select · d switch device · q quit"))
-	return headerBar(m) + "\n\n" + body.String()
+	if root {
+		b.WriteString("\n" + tip("↑/↓ move · Enter open · d switch device · q quit"))
+	} else {
+		b.WriteString("\n" + tip("↑/↓ move · Enter select · Esc back · r refresh · d switch device"))
+	}
+	return headerBar(m) + "\n\n" + b.String()
 }
 
 func (m model) viewOverview() string {
@@ -162,7 +186,7 @@ func (m model) viewPrompt() string {
 	b.WriteString(titleStyle.Render(a.label))
 	b.WriteString("\n\n")
 	if m.confirm {
-		if strings.HasPrefix(a.label, "HMAC:") {
+		if strings.HasPrefix(a.build(nil), "HMAC ") {
 			b.WriteString("  Changing policy can change the derived LUKS key. Keep recovery access.\n")
 			b.WriteString("  Press and release BOOT after confirming.\n\n")
 		}
@@ -172,8 +196,13 @@ func (m model) viewPrompt() string {
 		}
 		b.WriteString("  " + errStyle.Render("Confirm? ") + selStyle.Render("(y/N)") + "\n\n")
 		b.WriteString(tip("y to proceed, any other key to cancel"))
-		b.WriteString("\n\n  Summary: " + dimStyle.Render(a.build(m.values)))
+		if a.build(nil) == "RESTORE" {
+			b.WriteString("\n\n  Existing credentials and recovery secrets will be replaced.")
+		}
 	} else {
+		if step := a.code; step != nil {
+			fmt.Fprintf(&b, "  %d–%d bytes, no spaces\n\n", step.min, step.max)
+		}
 		for i, f := range a.fields {
 			prefix := "  "
 			if i == m.promptIdx {
@@ -181,7 +210,7 @@ func (m model) viewPrompt() string {
 			}
 			val := m.values[i]
 			if f.secret {
-				val = strings.Repeat("•", len(val))
+				val = strings.Repeat("•", utf8.RuneCountInString(val))
 			}
 			label := f.prompt
 			b.WriteString(fmt.Sprintf("%s %s: %s%s\n", prefix, label, val, func() string {
@@ -191,19 +220,31 @@ func (m model) viewPrompt() string {
 				return ""
 			}()))
 		}
-		b.WriteString("\n" + tip("type to enter · Enter next/submit · Esc cancel"))
+		if m.err != nil {
+			b.WriteString(errStyle.Render(m.err.Error()) + "\n")
+		}
+		b.WriteString("\n" + tip("Enter continue · Esc cancel"))
 	}
 	return headerBar(m) + "\n\n" + b.String()
 }
 
 func (m model) viewShow() string {
 	var b strings.Builder
+	if m.cur.label != "" {
+		b.WriteString(titleStyle.Render(m.cur.label) + "\n")
+	}
 	if m.err != nil {
 		b.WriteString(errStyle.Render("Error: "+m.err.Error()) + "\n\n")
 	} else {
 		b.WriteString(m.truncateOutput())
 	}
-	b.WriteString("\n" + tip("Enter/Esc to return"))
+	if !m.waitingConfirmation {
+		help := "Enter/Esc back"
+		if m.err == nil && m.maxOffset() > 0 {
+			help = "↑/↓ scroll · " + help
+		}
+		b.WriteString("\n" + tip(help))
+	}
 	return headerBar(m) + "\n\n" + b.String()
 }
 
@@ -227,12 +268,10 @@ func (m model) viewConsole() string {
 		b.WriteString(l + "\n")
 	}
 	b.WriteString(strings.Repeat("─", m.widthAtLeast(40)) + "\n")
-	b.WriteString("> " + m.consoleInput + "▌\n")
+	b.WriteString("> " + consoleDisplay(m.consoleInput) + "▌\n")
 	b.WriteString(tip("type a raw command (e.g. HELP) · Enter send · Esc back"))
 	return headerBar(m) + "\n\n" + b.String()
 }
-
-func (m model) connectedAs() bool { return m.device != nil }
 
 func (m model) widthAtLeast(n int) int {
 	if m.width > n {
@@ -241,26 +280,18 @@ func (m model) widthAtLeast(n int) int {
 	return n
 }
 
-// truncateOutput keeps the output readable within the window.
+func (m model) maxOffset() int {
+	return max(0, strings.Count(strings.TrimSuffix(m.output, "\n"), "\n")+1-max(1, m.height-6))
+}
+
 func (m model) truncateOutput() string {
-	out := m.output
-	if out == "" {
+	if m.output == "" {
 		return dimStyle.Render("(no output)")
 	}
-	max := m.height - 6
-	if max < 5 {
-		max = 5
-	}
-	lines := strings.Split(out, "\n")
-	if len(lines) <= max {
-		return out
-	}
-	var b bytes.Buffer
-	for _, l := range lines[:max] {
-		b.WriteString(l + "\n")
-	}
-	b.WriteString(dimStyle.Render(fmt.Sprintf("… %d more lines", len(lines)-max)) + "\n")
-	return b.String()
+	lines := strings.Split(strings.TrimSuffix(m.output, "\n"), "\n")
+	start := min(m.outputOffset, m.maxOffset())
+	end := min(len(lines), start+max(1, m.height-6))
+	return strings.Join(lines[start:end], "\n") + "\n"
 }
 
 func (m model) viewList() string {
@@ -284,9 +315,9 @@ func (m model) viewList() string {
 	help := "↑/↓ move · Enter/Esc back"
 	switch m.listKind {
 	case listProfiles:
-		help += " · s select · e rename · n create · x erase · g refresh"
+		help += " · s select · e rename · n create · x erase · r refresh"
 	case listCreds:
-		help += " · d delete · g refresh"
+		help += " · x delete · r refresh"
 	}
 	b.WriteString("\n" + tip(help))
 	return headerBar(m) + "\n\n" + b.String()
@@ -320,7 +351,7 @@ func (m model) renderTable(b *strings.Builder, header []string, rows [][]string)
 	b.WriteString(dimStyle.Render(strings.Repeat("─", sum(widths)+cols)) + "\n")
 
 	// Determine the visible window so the selection stays on screen.
-	avail := m.height - 6
+	avail := m.height - 10
 	if avail < 3 {
 		avail = 3
 	}
@@ -405,38 +436,6 @@ func yesno(b bool) string {
 	return "no"
 }
 
-func (m model) viewDisk() string {
-	var b strings.Builder
-	b.WriteString(titleStyle.Render("Drive") + "\n\n")
-
-	if m.listInput {
-		m.renderInput(&b)
-		return headerBar(m) + "\n\n" + b.String()
-	}
-
-	ds := m.diskStatus
-	if m.diskErr != nil {
-		b.WriteString(errStyle.Render("Error: "+m.diskErr.Error()) + "\n\n")
-	}
-	if m.diskStatus.Disk == "" && m.diskErr == nil {
-		b.WriteString(dimStyle.Render("(no status yet — press g to refresh)") + "\n\n")
-	} else if ds.Disk != "" {
-		b.WriteString("  State:        " + ds.Disk + "\n")
-		b.WriteString("  Disk PIN fails: " + itoaN(ds.DiskFail) + "\n")
-		b.WriteString("  PIN blocked:  " + yesNoUnknown(ds.DiskBlocked, ds.DiskFail) + "\n")
-		if ds.FlushPending {
-			b.WriteString("  (write flush pending — keep powered)\n")
-		}
-		b.WriteString("\n")
-	}
-	if m.listConfirm {
-		b.WriteString("  " + errStyle.Render("Confirm? ") + selStyle.Render("(y/N)") + "  " + dimStyle.Render(m.listCmd) + "\n\n")
-	}
-	b.WriteString(tip("g refresh · u unlock · l lock · f force · p set pin · b unblock(PUK) · x format · Esc back"))
-	return headerBar(m) + "\n\n" + b.String()
-}
-
-// renderInput draws the inline field prompt shared by list and disk screens.
 func (m model) renderInput(b *strings.Builder) {
 	b.WriteString(titleStyle.Render(m.listInputTitle) + "\n\n")
 	for i, f := range m.listInputFields {
@@ -446,7 +445,7 @@ func (m model) renderInput(b *strings.Builder) {
 		}
 		val := m.listInputVals[i]
 		if f.secret {
-			val = strings.Repeat("•", len(val))
+			val = strings.Repeat("•", utf8.RuneCountInString(val))
 		}
 		cursor := ""
 		if i == m.listInputCur {

@@ -15,8 +15,6 @@ func cliRun(port string, args []string) error {
 	}
 	defer dev.Disconnect()
 
-	// Consume the connect banner so the reply below is not polluted.
-	dev.Exec("")
 	reply, err := dev.Exec(cmd)
 	if err != nil {
 		return err

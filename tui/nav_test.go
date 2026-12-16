@@ -76,6 +76,7 @@ func TestListInputFlow(t *testing.T) {
 
 func TestFactoryResetNeedsConfirmation(t *testing.T) {
 	idx := -1
+	menu := sections[len(sections)-1].items
 	for i, a := range menu {
 		if a.label == "FACTORY RESET (erase keys)" {
 			idx = i
@@ -85,7 +86,7 @@ func TestFactoryResetNeedsConfirmation(t *testing.T) {
 	if idx < 0 {
 		t.Fatal("factory reset missing from menu")
 	}
-	m, cmd := (model{}).activate(idx)
+	m, cmd := (model{section: len(sections)}).activate(idx)
 	mm := m.(model)
 	if cmd != nil || mm.screen != scrPrompt || !mm.confirm {
 		t.Fatal("factory reset must prompt before sending")
@@ -100,8 +101,8 @@ func TestFactoryResetNeedsConfirmation(t *testing.T) {
 }
 
 func TestMenuKeepsSelectedItemVisible(t *testing.T) {
-	m := model{height: 12, width: 80, menuIdx: len(menu) - 1}
-	if !strings.Contains(m.viewMain(), "Quit") {
+	m := model{height: 12, width: 80, menuIdx: len(sections) - 1}
+	if !strings.Contains(m.viewMain(), "Maintenance") {
 		t.Fatal("selected menu item is not visible")
 	}
 }

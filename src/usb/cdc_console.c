@@ -413,7 +413,7 @@ static void cmd_help_hmac(void) {
 }
 
 static void cmd_status(void) {
-    char buf[420];
+    char buf[640];
     fj_security_t sec = {0};
     bool have_sec = fj_keys_get_security(&sec);
     const fj_hmac_policy_t *hmac_policy = fj_hmac_runtime_policy();
@@ -446,6 +446,9 @@ static void cmd_status(void) {
     snprintf(buf, sizeof(buf), "version: %s\r\n"
              "state: %s\r\n"
              "disk: %s\r\n"
+             "passphrase: %s\r\n"
+             "ctap_pin: %s\r\n"
+             "disk_pin: %s\r\n"
              "pass_blocked: %s\r\n"
              "pass_fail: %u\r\n"
              "ctap_pin_blocked: %s\r\n"
@@ -467,6 +470,9 @@ static void cmd_status(void) {
              FJ_VERSION_STRING,
              fj_state_get() == FJ_STATE_UNLOCKED ? "unlocked" : "locked",
              fj_msc_is_ready() ? "unlocked" : "locked",
+             fj_state_pin_configured() ? "set" : "unset",
+             fj_state_ctap2_pin_configured() ? "set" : "unset",
+             fj_msc_has_pin() ? "set" : "unset",
              (have_sec && sec.pass_blocked) ? "yes" : "no", (unsigned)sec.pass_fail,
              (have_sec && sec.ctap_pin_blocked) ? "yes" : "no", (unsigned)sec.ctap_pin_fail,
              (have_sec && sec.disk_blocked) ? "yes" : "no", (unsigned)sec.disk_fail,

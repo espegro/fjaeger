@@ -31,32 +31,46 @@ no runtime dependencies beyond glibc.
 - **Script / single command:** `./fjaeger-tui /dev/ttyACM0 PROFILE LIST`
   prints the raw reply. Useful for automation and quick checks.
 
-Menu covers: status (live), lock/unlock (pass and PUK), set passphrase / CTAP2 PIN /
-PUK, auto-lock timeout, backup/restore, reboot / reboot-to-bootsel, and a raw
-console. HMAC listing, initialization, policy changes, credential deletion,
-presence selection and factory reset are available in the main menu. These
-commands can also be used in the raw console. Factory reset requires an unlocked
-device, an explicit TUI confirmation and a fresh BOOT press and release. See
-the [hmac guide](../docs/hmac-luks.md) and [reset guide](../docs/backup-reset.md).
+## First setup
 
-The main screen shows a live overview of device and drive lock state, profile,
-auto-lock and presence settings, and HMAC policy/root/armed state and credential
-count. The detailed live status view groups these with recovery and retry-lock
-information.
+On a blank device the TUI offers **Guided setup**. You can also open it from
+**Access & setup** to resume later. Enter each new code twice. Each successful
+step is saved immediately. Press `Esc` to leave or `Ctrl+S` to skip an optional
+step before confirmation.
 
-Profiles, Credentials and Disk each open a single, dedicated screen (arrow
-up/down navigation where a list is shown):
+1. The device passphrase protects your keys. Setup unlocks the device after saving it.
+2. The recovery PUK restores access if you lose your passphrase. Keep it separately.
+3. The FIDO PIN is used by CTAP2 clients.
+4. The disk PIN protects the encrypted drive. First initialization may take
+   several minutes. Keep the device connected until it finishes.
 
-- **Profiles** — table of profiles with the active one marked. Keys: `s` set
-  active, `e` rename, `n` create, `x` erase, `g` refresh.
-- **Credentials** — table of credentials in the active profile. Keys: `d`
-  delete, `g` refresh.
-- **Disk** — live `DISK STATUS`, plus operations. Keys: `g` refresh,
-  `u` unlock, `l` lock, `f` force lock, `p` set disk PIN, `b` unblock (PUK),
-  `x` format.
+Setup skips codes reported as set. Older firmware reports only the PUK, so
+the welcome screen may also appear on a configured device without a PUK.
+For each unknown code choose `k` to keep it or `n` to create one. If you keep
+the passphrase, enter it to unlock the device. After setup, use **Access &
+setup → Lock device** before leaving the device unattended.
 
-Destructive actions ask for confirmation (`y/N`); rename/create and the disk
-PIN/PUK/UNLOCK prompts use an inline input field.
+Backup passwords are chosen per backup. HMAC setup is separate and optional.
+
+## Navigation
+
+Use `↑/↓` to move, `Enter` to open a group or select an action, and `Esc` to go
+back. Press `d` to switch devices or `q` to quit from Home or a group.
+
+- **Access & setup** handles locking, unlocking, recovery and code changes.
+- **Profiles & keys** contains profiles and credentials. Use `s` to select a
+  profile, `e` to rename it and `n` to create one. In either list use `x` to
+  delete the selection or `r` to refresh.
+- **Encrypted drive** shows drive status and pending writes. Use `u` to unlock,
+  `l` to lock, `p` to set the PIN, `b` to unblock, `f` to force lock or
+  `x` to format an unlocked drive.
+- **Backup & restore** reads and writes FJAEGER.BAK on the unlocked drive.
+- **HMAC & LUKS** manages [HMAC credentials and policy](../docs/hmac-luks.md).
+- **Device settings** includes live status, auto-lock and presence. Use
+  `↑/↓` to scroll through detailed status.
+- **Maintenance** contains the raw console, reboot and [factory reset](../docs/backup-reset.md).
+  Factory reset requires an unlocked device, confirmation and a fresh BOOT
+  press and release.
 
 ## Device access
 

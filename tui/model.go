@@ -14,12 +14,12 @@ import (
 
 type tickMsg time.Time
 type statusMsg Status
+type statusError struct{ err error }
 type resultMsg string
 type consoleResultMsg string
 type errMsg error
 type listProfilesMsg []Profile
 type listCredsMsg []Cred
-type diskMsg Status
 
 type listKind int
 
@@ -39,7 +39,7 @@ const (
 	scrShow
 	scrConsole
 	scrList
-	scrDisk
+	scrSetup
 )
 
 type fieldDef struct {
@@ -54,56 +54,18 @@ const (
 	kStatus
 	kConsole
 	kReset
-	kSep
-	kQuit
+	kSetup
 	kProfiles
 	kCreds
-	kDisk
 )
 
 type act struct {
+	code   *setupStep
 	kind   kind
 	label  string
 	fields []fieldDef
 	askYes bool
 	build  func([]string) string
-}
-
-var menu = []act{
-	{kStatus, "Status (live)", nil, false, nil},
-	{kind: kSep},
-	{kCmd, "HMAC: list credentials", nil, false, func([]string) string { return "HMAC LIST" }},
-	{kCmd, "HMAC: initialize (BOOT required)", nil, true, func([]string) string { return "HMAC init" }},
-	{kCmd, "HMAC: PIN + BOOT", nil, true, func([]string) string { return "HMAC pin-button" }},
-	{kCmd, "HMAC: PIN only", nil, true, func([]string) string { return "HMAC pin" }},
-	{kCmd, "HMAC: automatic (no PIN)", nil, true, func([]string) string { return "HMAC auto" }},
-	{kCmd, "HMAC: armed (no PIN)", nil, true, func([]string) string { return "HMAC armed" }},
-	{kCmd, "HMAC: delete credential", []fieldDef{{"32-character hex credential ID", false}}, true, func(v []string) string { return "HMAC DELETE " + v[0] }},
-	{kind: kSep},
-	{kCmd, "Lock device", nil, false, func(v []string) string { return "LOCK" }},
-	{kCmd, "Unlock device", []fieldDef{{"Passphrase", true}}, false, func(v []string) string { return "UNLOCK " + v[0] }},
-	{kCmd, "Unlock via PUK", []fieldDef{{"Recovery PUK", true}}, false, func(v []string) string { return "UNLOCKPUK " + v[0] }},
-	{kCmd, "Set unlock passphrase", []fieldDef{{"New passphrase", true}}, false, func(v []string) string { return "SETPASS " + v[0] }},
-	{kCmd, "Set CTAP2 PIN", []fieldDef{{"New CTAP2 PIN", true}}, false, func(v []string) string { return "SETPIN " + v[0] }},
-	{kCmd, "Set / change recovery PUK", []fieldDef{{"New PUK", true}}, false, func(v []string) string { return "PUK " + v[0] }},
-	{kCmd, "Auto-lock timeout", []fieldDef{{"Seconds (0 = off)", false}}, false, func(v []string) string { return "TIMEOUT " + v[0] }},
-	{kind: kSep},
-	{kDisk, "Disk (status / unlock / lock / pin / format)", nil, false, nil},
-	{kind: kSep},
-	{kProfiles, "Profiles (create / select / rename / erase)", nil, false, nil},
-	{kCreds, "Credentials (list / delete)", nil, false, nil},
-	{kind: kSep},
-	{kCmd, "Backup to drive", []fieldDef{{"Backup password", true}}, false, func(v []string) string { return "BACKUP " + v[0] }},
-	{kCmd, "Restore from drive", []fieldDef{{"Backup password", true}, {"New passphrase", true}, {"New PUK", true}}, false, func(v []string) string { return "RESTORE " + v[0] + " " + v[1] + " " + v[2] }},
-	{kind: kSep},
-	{kCmd, "Presence: BOOT button", nil, false, func([]string) string { return "PRESENCE button" }},
-	{kCmd, "Presence: automatic (hold BOOT)", nil, false, func([]string) string { return "PRESENCE auto" }},
-	{kind: kSep},
-	{kCmd, "FACTORY RESET (erase keys)", nil, true, func([]string) string { return "FACTORY RESET YES" }},
-	{kConsole, "Raw console", nil, false, nil},
-	{kReset, "Reboot device (app mode)", nil, false, func([]string) string { return "RESET" }},
-	{kReset, "Reboot to USB bootloader", nil, false, func([]string) string { return "RESET BOOTSEL" }},
-	{kQuit, "Quit", nil, false, nil},
 }
 
 type model struct {
@@ -122,6 +84,8 @@ type model struct {
 
 	screen  screen
 	menuIdx int
+	section int // zero is the home screen
+	setup   wizard
 
 	cur                 act
 	values              []string
@@ -130,9 +94,10 @@ type model struct {
 	resetAfter          bool
 	waitingConfirmation bool
 
-	output string
-	err    error
-	live   bool
+	output       string
+	outputOffset int
+	err          error
+	live         bool
 
 	consoleInput string
 	consoleLog   []string
@@ -150,10 +115,6 @@ type model struct {
 	listInputVals   []string
 	listInputCur    int
 	listInputAction func([]string) string
-	inputScreen     screen
-
-	diskStatus Status
-	diskErr    error
 }
 
 var (
@@ -187,7 +148,7 @@ func (m model) fetchStatus() tea.Cmd {
 		}
 		r, err := m.device.Exec("STATUS")
 		if err != nil {
-			return errMsg(err)
+			return statusError{err}
 		}
 		return statusMsg(ParseStatus(r))
 	})
@@ -293,37 +254,6 @@ func (m model) listLen() int {
 	return len(m.listCreds)
 }
 
-func (m model) fetchDisk() tea.Cmd {
-	return m.deviceCmd(func() tea.Msg {
-		if m.device == nil || !m.device.Connected() {
-			return errMsg(errors.New("not connected"))
-		}
-		r, err := m.device.Exec("DISK STATUS")
-		if err != nil {
-			return errMsg(err)
-		}
-		return diskMsg(ParseStatus(r))
-	})
-}
-
-// execAndRefreshDisk runs a disk command then reloads DISK STATUS, staying on
-// the disk screen with the updated state in one serial transaction.
-func (m model) execAndRefreshDisk(command string) tea.Cmd {
-	return m.deviceCmd(func() tea.Msg {
-		if m.device == nil || !m.device.Connected() {
-			return errMsg(errors.New("not connected"))
-		}
-		if _, err := m.device.Exec(command); err != nil {
-			return errMsg(err)
-		}
-		r, err := m.device.Exec("DISK STATUS")
-		if err != nil {
-			return errMsg(err)
-		}
-		return diskMsg(ParseStatus(r))
-	})
-}
-
 // ---------------------------------------------------------------- Update
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -352,8 +282,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateConsole(msg)
 		case scrList:
 			return m.updateList(msg)
-		case scrDisk:
-			return m.updateDisk(msg)
+		case scrSetup:
+			return m.updateSetup(msg)
 		}
 
 	case tickMsg:
@@ -364,10 +294,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, tickCmd())
 		return m, tea.Batch(cmds...)
 
-	case diskMsg:
-		m.diskStatus = Status(msg)
-		m.diskErr = nil
-		return m, nil
+	case setupReply:
+		return m.finishSetupStep(msg)
 
 	case listProfilesMsg:
 		m.listProfiles = []Profile(msg)
@@ -399,11 +327,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.screen = scrMain
 		return m, m.fetchStatus()
 
+	case statusError:
+		if m.screen != scrMain && !(m.screen == scrShow && m.live) {
+			return m, nil
+		}
+		m.statusOK = false
+		return m.Update(errMsg(msg.err))
 	case statusMsg:
+		if m.screen == scrSetup {
+			return m, nil
+		}
+		first := !m.statusOK
 		m.status = Status(msg)
-		m.statusOK = true
-		m.live = true
-		if m.screen == scrShow {
+		m.statusOK = m.status.State == "locked" || m.status.State == "unlocked"
+		if first && m.screen == scrMain && m.section == 0 && m.offerSetup() {
+			return m.startSetup()
+		}
+		if m.screen == scrShow && m.live {
 			m.renderStatus()
 		}
 		return m, nil
@@ -427,14 +367,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case errMsg:
 		m.waitingConfirmation = false
+		m.resetAfter = false
 		m.err = msg
 		if m.screen == scrConsole {
 			m.consoleLog = append(m.consoleLog, errStyle.Render(msg.Error()))
-			return m, nil
-		}
-		if m.screen == scrDisk {
-			m.diskErr = msg
-			m.diskStatus = Status{}
 			return m, nil
 		}
 		m.screen = scrShow
@@ -509,46 +445,64 @@ func (m model) updateConnect(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // ---------------------------------------------------------------- main menu
 
 func (m model) updateMain(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	n := len(sections)
+	if m.section != 0 {
+		n = len(sections[m.section-1].items)
+	}
 	switch msg.Type {
 	case tea.KeyCtrlC:
 		return m, tea.Quit
 	case tea.KeyUp:
-		m.moveMenu(-1)
+		m.menuIdx = (m.menuIdx + n - 1) % n
 	case tea.KeyDown, tea.KeyTab:
-		m.moveMenu(1)
-	case tea.KeyEnter:
-		return m.activate(m.menuIdx)
+		m.menuIdx = (m.menuIdx + 1) % n
+	case tea.KeyEsc, tea.KeyLeft:
+		if m.section != 0 {
+			m.menuIdx = m.section - 1
+			m.section = 0
+		}
+	case tea.KeyEnter, tea.KeyRight:
+		if m.section == 0 {
+			m.section = m.menuIdx + 1
+			m.menuIdx = 0
+		} else if msg.Type == tea.KeyEnter {
+			return m.activate(m.menuIdx)
+		}
 	case tea.KeyRunes:
-		switch strings.ToLower(string(msg.Runes)) {
+		key := strings.ToLower(string(msg.Runes))
+		switch key {
 		case "d":
 			return m.switchDevice()
 		case "q":
 			return m, tea.Quit
 		}
+		if m.section != 0 {
+			group := sections[m.section-1]
+			if key == "r" || key == "g" {
+				return m, m.fetchStatus()
+			}
+			if len(key) == 1 {
+				if idx := strings.Index(group.keys, key); idx >= 0 {
+					return m.activate(idx)
+				}
+			}
+		}
 	}
 	return m, nil
 }
 
-func (m *model) moveMenu(d int) {
-	for i := 0; i < len(menu); i++ {
-		m.menuIdx = (m.menuIdx + d + len(menu)) % len(menu)
-		if menu[m.menuIdx].kind != kSep {
-			return
-		}
-	}
-}
-
 func (m model) activate(idx int) (tea.Model, tea.Cmd) {
-	a := menu[idx]
-	switch a.kind {
-	case kQuit:
-		return m, tea.Quit
-	case kSep:
-		return m, nil
-	}
+	a := sections[m.section-1].items[idx]
+	m.err = nil
+	m.output = ""
 	m.cur = a
+	m.outputOffset = 0
+	m.menuIdx = idx
 	switch a.kind {
+	case kSetup:
+		return m.startSetup()
 	case kStatus:
+		m.screen = scrShow
 		m.live = true
 		m.output = ""
 		return m, m.fetchStatus()
@@ -556,30 +510,28 @@ func (m model) activate(idx int) (tea.Model, tea.Cmd) {
 		m.screen = scrConsole
 		return m, nil
 	case kProfiles:
+		m.listProfiles = nil
 		m.listKind = listProfiles
 		m.listSel = 0
 		m.listConfirm = false
 		m.screen = scrList
 		return m, m.fetchProfiles()
 	case kCreds:
+		m.listCreds = nil
 		m.listKind = listCreds
 		m.listSel = 0
 		m.listConfirm = false
 		m.screen = scrList
 		return m, m.fetchCreds()
-	case kDisk:
-		m.listConfirm = false
-		m.listInput = false
-		m.screen = scrDisk
-		return m, m.fetchDisk()
 	case kReset:
+		m.values = nil
 		m.confirm = true
 		m.promptIdx = 0
 		m.screen = scrPrompt
 		return m, nil
 	case kCmd:
 		if len(a.fields) == 0 && !a.askYes {
-			return m, m.execCommand(a.build(nil))
+			return m.submit(a.build(nil))
 		}
 		m.values = make([]string, len(a.fields))
 		m.promptIdx = 0
@@ -593,24 +545,39 @@ func (m model) activate(idx int) (tea.Model, tea.Cmd) {
 // ---------------------------------------------------------------- prompt
 
 func (m model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.Type == tea.KeyEsc || (m.confirm && msg.Type != tea.KeyCtrlC && !strings.EqualFold(msg.String(), "y")) {
+		m.values = nil
+		m.screen = scrMain
+		m.err = nil
+		return m, nil
+	}
 	switch msg.Type {
 	case tea.KeyCtrlC:
 		return m, tea.Quit
-	case tea.KeyEsc:
-		m.screen = scrMain
-		return m, nil
 	case tea.KeyBackspace:
-		if m.confirm {
-			m.screen = scrMain
-			return m, nil
-		}
 		if len(m.values[m.promptIdx]) > 0 {
-			m.values[m.promptIdx] = m.values[m.promptIdx][:len(m.values[m.promptIdx])-1]
+			m.values[m.promptIdx] = dropRune(m.values[m.promptIdx])
 		}
 	case tea.KeyEnter:
-		if m.confirm {
-			m.screen = scrMain
+		if m.values[m.promptIdx] == "" {
+			m.err = errors.New("Enter a value")
 			return m, nil
+		}
+		m.err = nil
+		if step := m.cur.code; step != nil {
+			if n := len(m.values[m.promptIdx]); n < step.min || n > step.max {
+				m.err = fmt.Errorf("Use %d–%d bytes", step.min, step.max)
+				return m, nil
+			}
+			if m.promptIdx == 1 {
+				if m.values[0] != m.values[1] {
+					m.values = make([]string, 2)
+					m.promptIdx = 0
+					m.err = errors.New("Entries did not match. Enter both again.")
+					return m, nil
+				}
+				return m.submit(m.cur.build(m.values[:1]))
+			}
 		}
 		if m.promptIdx < len(m.cur.fields)-1 {
 			m.promptIdx++
@@ -619,35 +586,47 @@ func (m model) updatePrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			return m.submit(m.cur.build(m.values))
 		}
-	case tea.KeyRunes:
+	case tea.KeyRunes, tea.KeySpace, tea.KeyTab:
 		if m.confirm {
-			for _, r := range msg.Runes {
-				if r == 'y' || r == 'Y' {
-					return m.submit(m.cur.build(m.values))
-				}
-				m.screen = scrMain
-				return m, nil
-			}
-		} else {
-			for _, r := range msg.Runes {
-				m.values[m.promptIdx] += string(r)
-			}
+			return m.submit(m.cur.build(m.values))
 		}
+		if msg.Type != tea.KeyRunes || !validToken(string(msg.Runes)) {
+			m.values[m.promptIdx] = ""
+			m.err = errors.New("Re-enter the value without spaces or control characters")
+			return m, nil
+		}
+		m.err = nil
+		m.values[m.promptIdx] += string(msg.Runes)
 	}
 	return m, nil
 }
 
 func (m model) submit(cmd string) (tea.Model, tea.Cmd) {
+	m.values = nil
+	if cmd == "DISK FORMAT YES" && m.status.Disk != "unlocked" {
+		m.screen = scrShow
+		m.err = errors.New("Unlock the drive first. For a damaged drive, use the interactive serial console for recovery.")
+		return m, nil
+	}
+	if len(cmd) > 95 || strings.ContainsAny(cmd, "\r\n") {
+		m.screen = scrShow
+		m.err = errors.New("Command exceeds the 95-byte console limit")
+		return m, nil
+	}
+	m.screen = scrShow
+	m.err = nil
+	m.live = false
+	m.waitingConfirmation = true
+	m.output = "Waiting for device…"
 	if m.cur.kind == kReset {
 		m.resetAfter = true
 		return m, m.resetDevice(cmd)
 	}
 	if strings.HasPrefix(cmd, "HMAC ") || cmd == "FACTORY RESET YES" {
-		m.screen = scrShow
-		m.err = nil
-		m.live = false
 		m.output = "Waiting for device. If requested, press and release BOOT within 30 seconds."
-		m.waitingConfirmation = true
+	}
+	if cmd == "DISK FORMAT YES" || strings.HasPrefix(cmd, "DISK SETPIN ") {
+		m.output = "Preparing drive. This may take several minutes. Keep the device connected."
 	}
 	return m, m.execCommand(cmd)
 }
@@ -659,13 +638,38 @@ func (m model) updateShow(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch msg.Type {
+	case tea.KeyUp:
+		m.outputOffset = max(0, m.outputOffset-1)
+	case tea.KeyDown:
+		m.outputOffset = min(m.maxOffset(), m.outputOffset+1)
 	case tea.KeyEsc, tea.KeyEnter:
 		m.screen = scrMain
+		m.err = nil
 		m.live = false
+		return m, m.fetchStatus()
 	case tea.KeyCtrlC:
 		return m, tea.Quit
 	}
 	return m, nil
+}
+
+func consoleDisplay(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return line
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "UNLOCK", "UNLOCKPUK", "SETPASS", "PUK", "SETPIN", "BACKUP", "RESTORE":
+		return fields[0] + " ••••"
+	case "DISK":
+		switch strings.ToUpper(fields[1]) {
+		case "UNLOCK", "UNBLOCK", "SETPIN":
+			if len(fields) > 2 {
+				return fields[0] + " " + fields[1] + " ••••"
+			}
+		}
+	}
+	return line
 }
 
 func (m model) updateConsole(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -673,11 +677,12 @@ func (m model) updateConsole(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyCtrlC:
 		return m, tea.Quit
 	case tea.KeyEsc:
+		m.consoleInput = ""
 		m.screen = scrMain
-		return m, nil
+		return m, m.fetchStatus()
 	case tea.KeyBackspace:
 		if len(m.consoleInput) > 0 {
-			m.consoleInput = m.consoleInput[:len(m.consoleInput)-1]
+			m.consoleInput = dropRune(m.consoleInput)
 		}
 	case tea.KeyEnter:
 		line := strings.TrimSpace(m.consoleInput)
@@ -685,11 +690,13 @@ func (m model) updateConsole(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if line == "" {
 			return m, nil
 		}
-		m.consoleLog = append(m.consoleLog, "> "+line)
+		m.consoleLog = append(m.consoleLog, "> "+consoleDisplay(line))
 		return m, m.consoleSend(line)
+	case tea.KeySpace:
+		m.consoleInput += " "
 	case tea.KeyRunes:
-		for _, r := range msg.Runes {
-			m.consoleInput += string(r)
+		if !strings.ContainsAny(string(msg.Runes), "\r\n") {
+			m.consoleInput += string(msg.Runes)
 		}
 	}
 	return m, nil
@@ -718,6 +725,9 @@ func (m model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.listSel++
 		}
 	case tea.KeyRunes:
+		if msg.Paste || len(msg.Runes) != 1 {
+			return m, nil
+		}
 		for _, r := range msg.Runes {
 			if m.listConfirm {
 				if r == 'y' || r == 'Y' {
@@ -725,7 +735,7 @@ func (m model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					return m, m.execAndRefresh(m.listCmd, m.listKind)
 				}
 				m.listConfirm = false
-				continue
+				return m, nil
 			}
 			switch m.listKind {
 			case listProfiles:
@@ -746,7 +756,7 @@ func (m model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.startListInput("Create profile",
 						[]fieldDef{{"Profile id (0-15)", false}, {"Name", false}},
 						func(v []string) string { return "PROFILE CREATE " + v[0] + " " + v[1] })
-				case 'x', 'X', 'd', 'D':
+				case 'x', 'X':
 					if id, ok := m.selectedProfileID(); ok {
 						m.listConfirm = true
 						m.listCmd = "PROFILE ERASE " + id
@@ -756,7 +766,7 @@ func (m model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				switch r {
 				case 'r', 'R', 'g', 'G':
 					return m, m.fetchCreds()
-				case 'd', 'D':
+				case 'x', 'X', 'd', 'D':
 					if id, ok := m.selectedCredID(); ok {
 						m.listConfirm = true
 						m.listCmd = "CREDS DEL " + id + " yes"
@@ -770,21 +780,13 @@ func (m model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // startListInput prepares and opens an inline field prompt inside a list screen.
 func (m *model) startListInput(title string, fields []fieldDef, action func([]string) string) {
-	m.startInput(title, fields, action, scrList)
-}
-
-func (m *model) startDiskInput(title string, fields []fieldDef, action func([]string) string) {
-	m.startInput(title, fields, action, scrDisk)
-}
-
-func (m *model) startInput(title string, fields []fieldDef, action func([]string) string, target screen) {
 	m.listInput = true
 	m.listInputTitle = title
 	m.listInputFields = fields
 	m.listInputVals = make([]string, len(fields))
 	m.listInputCur = 0
 	m.listInputAction = action
-	m.inputScreen = target
+
 	m.listConfirm = false
 }
 
@@ -798,7 +800,7 @@ func (m model) updateListInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyBackspace:
 		if len(m.listInputVals[m.listInputCur]) > 0 {
-			m.listInputVals[m.listInputCur] = m.listInputVals[m.listInputCur][:len(m.listInputVals[m.listInputCur])-1]
+			m.listInputVals[m.listInputCur] = dropRune(m.listInputVals[m.listInputCur])
 		}
 	case tea.KeyEnter:
 		if m.listInputCur < len(m.listInputFields)-1 {
@@ -806,65 +808,12 @@ func (m model) updateListInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			cmd := m.listInputAction(m.listInputVals)
 			m.listInput = false
-			if m.inputScreen == scrDisk {
-				return m, m.execAndRefreshDisk(cmd)
-			}
 			return m, m.execAndRefresh(cmd, m.listKind)
 		}
 	case tea.KeyRunes:
-		if m.listInputCur < len(m.listInputFields) {
+		if m.listInputCur < len(m.listInputFields) && !strings.ContainsAny(string(msg.Runes), "\r\n") {
 			for _, r := range msg.Runes {
 				m.listInputVals[m.listInputCur] += string(r)
-			}
-		}
-	}
-	return m, nil
-}
-
-// updateDisk drives the single consolidated disk screen.
-func (m model) updateDisk(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.listInput {
-		return m.updateListInput(msg)
-	}
-	switch msg.Type {
-	case tea.KeyCtrlC:
-		return m, tea.Quit
-	case tea.KeyEsc, tea.KeyEnter:
-		m.screen = scrMain
-		return m, nil
-	case tea.KeyRunes:
-		for _, r := range msg.Runes {
-			if m.listConfirm {
-				if r == 'y' || r == 'Y' {
-					m.listConfirm = false
-					return m, m.execAndRefreshDisk(m.listCmd)
-				}
-				m.listConfirm = false
-				continue
-			}
-			switch r {
-			case 'g', 'G', 'r', 'R':
-				return m, m.fetchDisk()
-			case 'u', 'U':
-				m.startDiskInput("Unlock drive",
-					[]fieldDef{{"Disk PIN", true}},
-					func(v []string) string { return "DISK UNLOCK " + v[0] })
-			case 'l', 'L':
-				return m, m.execAndRefreshDisk("DISK LOCK")
-			case 'f', 'F':
-				m.listConfirm = true
-				m.listCmd = "DISK LOCK FORCE YES"
-			case 'p', 'P':
-				m.startDiskInput("Set disk PIN",
-					[]fieldDef{{"New disk PIN", true}},
-					func(v []string) string { return "DISK SETPIN " + v[0] })
-			case 'b', 'B':
-				m.startDiskInput("Clear disk-PIN lock (PUK)",
-					[]fieldDef{{"Recovery PUK", true}},
-					func(v []string) string { return "DISK UNBLOCK " + v[0] })
-			case 'x', 'X':
-				m.listConfirm = true
-				m.listCmd = "DISK FORMAT YES"
 			}
 		}
 	}
@@ -955,7 +904,7 @@ func (m model) connLine() string {
 		if m.port.serial != "" {
 			id = m.port.serial + " · " + id
 		}
-		if m.statusOK {
+		if m.statusOK && m.screen != scrMain && m.screen != scrSetup {
 			details := fmt.Sprintf(" · %s · drive %s · profile %s", m.status.State, m.status.Disk, itoaN(m.status.Profile))
 			if lipgloss.Width(" Fjaeger TUI   |  connected · "+id+details) <= m.width {
 				id += details

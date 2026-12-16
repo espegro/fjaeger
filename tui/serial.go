@@ -75,7 +75,13 @@ func (d *Device) readUntilDeadline(deadline time.Time) (string, error) {
 		n, err := d.port.Read(tmp)
 		if n > 0 {
 			buf.Write(tmp[:n])
-			if bytes.Contains(buf.Bytes(), []byte(prompt)) {
+			// Opening CDC may produce a welcome prompt before the first reply.
+			if _, rest, ok := bytes.Cut(buf.Bytes(), []byte("Type HELP for commands.\r\n"+prompt)); ok {
+				data := bytes.Clone(rest)
+				buf.Reset()
+				buf.Write(data)
+			}
+			if bytes.HasSuffix(buf.Bytes(), []byte(prompt)) {
 				d.needsSync = false
 				d.promptTail = nil
 				return buf.String(), nil
@@ -133,7 +139,13 @@ func (d *Device) Exec(cmd string) (string, error) {
 	} else if n != len(line) {
 		return "", io.ErrShortWrite
 	}
-	raw, err := d.readUntilPrompt()
+	const setDiskPIN = "DISK SETPIN "
+	timeout := execTimeout
+	if strings.EqualFold(cmd, "DISK FORMAT YES") || strings.EqualFold(cmd[:min(len(cmd), len(setDiskPIN))], setDiskPIN) {
+		// Initializing every flash block can take several minutes.
+		timeout = 10 * time.Minute
+	}
+	raw, err := d.readUntilDeadline(time.Now().Add(timeout))
 	if err != nil {
 		return "", err
 	}
