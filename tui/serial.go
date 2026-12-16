@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.bug.st/serial"
@@ -22,10 +23,12 @@ const (
 
 // Device wraps a serial connection to the Fjaeger console.
 type Device struct {
-	mu         sync.Mutex
-	port       serial.Port
-	needsSync  bool
-	promptTail []byte
+	mu           sync.Mutex
+	port         serial.Port
+	needsSync    bool
+	promptTail   []byte
+	bootDeadline atomic.Pointer[time.Time]
+	onBoot       func(string)
 }
 
 // Connect opens the serial port at path.
@@ -67,6 +70,12 @@ func (d *Device) readUntilPrompt() (string, error) {
 }
 
 func (d *Device) readUntilDeadline(deadline time.Time) (string, error) {
+	return d.readReply(deadline, false)
+}
+
+func (d *Device) readReply(deadline time.Time, watchBoot bool) (string, error) {
+	var instructionEnd int
+	defer d.bootDeadline.Store(nil)
 	var buf bytes.Buffer
 	buf.Write(d.promptTail)
 	d.needsSync = true
@@ -81,9 +90,38 @@ func (d *Device) readUntilDeadline(deadline time.Time) (string, error) {
 				buf.Reset()
 				buf.Write(data)
 			}
+			// The installed firmware can print a prompt immediately after a
+			// BOOT request, before the actual OK/ERR. It may even share a
+			// USB packet with the final reply. Strip only that first prompt.
+			if watchBoot && instructionEnd == 0 {
+				if start := bytes.Index(buf.Bytes(), []byte("\r\nPress and release BOOT")); start >= 0 {
+					line := buf.Bytes()[start+2:]
+					if end := bytes.Index(line, []byte("\r\n")); end >= 0 {
+						instructionEnd = start + 2 + end + 2
+						until := time.Now().Add(30 * time.Second)
+						d.bootDeadline.Store(&until)
+						if d.onBoot != nil {
+							d.onBoot(string(line[:end]))
+						}
+					}
+				}
+			}
+			if instructionEnd > 0 && bytes.Contains(buf.Bytes()[instructionEnd:], []byte("BOOT approved.")) {
+				d.bootDeadline.Store(nil)
+			}
+			if instructionEnd > 0 && bytes.HasPrefix(buf.Bytes()[instructionEnd:], []byte(prompt)) {
+				b := buf.Bytes()
+				copy(b[instructionEnd:], b[instructionEnd+len(prompt):])
+				buf.Truncate(len(b) - len(prompt))
+			}
 			if bytes.HasSuffix(buf.Bytes(), []byte(prompt)) {
 				d.needsSync = false
 				d.promptTail = nil
+				if instructionEnd > 0 {
+					// Return just the result. Replaying a BOOT request after success
+					// would incorrectly ask the user to press the button again.
+					return "\r\n" + string(buf.Bytes()[instructionEnd:]), nil
+				}
 				return buf.String(), nil
 			}
 		}
@@ -145,7 +183,12 @@ func (d *Device) Exec(cmd string) (string, error) {
 		// Initializing every flash block can take several minutes.
 		timeout = 10 * time.Minute
 	}
-	raw, err := d.readUntilDeadline(time.Now().Add(timeout))
+	verb, _, _ := strings.Cut(strings.TrimSpace(cmd), " ")
+	if strings.EqualFold(verb, "TRANSFER") && cmd != verb {
+		timeout = 2 * time.Minute
+	}
+	watchBoot := strings.EqualFold(verb, "TRANSFER") || strings.EqualFold(verb, "FACTORY") || strings.EqualFold(verb, "HMAC")
+	raw, err := d.readReply(time.Now().Add(timeout), watchBoot)
 	if err != nil {
 		return "", err
 	}

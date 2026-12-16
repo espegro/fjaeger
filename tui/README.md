@@ -125,41 +125,39 @@ Firmware and OTP remain. See [factory reset](../docs/backup-reset.md#factory-res
 Leave the devices connected and powered throughout. Close windows and files
 on both drives. Linux needs `udisksctl`.
 
-1. Choose **Wipe & transfer (erase target)** on the source and select the
-   target by USB serial number. Unlock the source and its disk. A configured
-   target must be unlocked with its existing passphrase. Its old disk PIN
-   is unnecessary. If older firmware cannot report whether a passphrase
-   exists, choose `b` only for a known blank device or `u` to unlock it.
-2. Press `y` to export the source. The TUI checks the encrypted backup
-   format, keeps the encrypted copy in memory and locks the source before
-   offering to erase the target. An existing source backup stops export.
-3. Enter and confirm the target's permanent passphrase (8–55 bytes),
-   disk PIN and FIDO PIN (4–32 bytes each). Spaces are unsupported.
-   On the serial confirmation screen, use `Ctrl+R` in private to reveal
-   and securely record the random temporary passphrase in case the device
-   loses power during initial setup. Press `Ctrl+R` again to hide it.
-4. Check both serial numbers. Type the **target serial number** manually and
-   press Enter. A blank target skips reset. For a configured target, press
-   and release **BOOT on the target** when prompted within 30 seconds.
-   This reset cannot be undone. The TUI checks the reset result, uses the
-   temporary passphrase for the first unlock, then immediately installs your
-   chosen passphrase. Initializing the drive can take several minutes.
-5. For a combined backup, approve HMAC initialization with a separate BOOT
-   press. The new target starts with PIN + BOOT. Compare its policy with
-   the source before using LUKS. A legacy backup leaves HMAC disabled,
-   even if HMAC was enabled before the reset.
-6. Enter and confirm a new recovery PUK (at least 8 bytes, up to 63 bytes
-   together with the passphrase). Press `y` to copy, verify and restore the
-   source keys. Test login with only the target connected before retiring
-   the source.
+1. Update **target firmware** to a build supporting `TRANSFER`. The TUI
+   checks support before export. The source can use the existing backup
+   protocol. Choose **Wipe & transfer (erase target)** on the source, select
+   the target by serial number and unlock as prompted. A configured target
+   requires its current passphrase. Its old disk PIN is unnecessary.
+2. Export starts automatically. The TUI checks the encrypted backup's format
+   and size, keeps it in memory and locks the source (red blink). It stops if
+   a source backup already exists. The source retains its credentials.
+3. Enter and confirm the target passphrase, recovery PUK, disk PIN and FIDO
+   PIN on the same screen. Passphrase and PUK each need at least 8 bytes,
+   up to 63 bytes together. PINs take 4–32 bytes each. Spaces are unsupported.
+4. Check both serial numbers and the HMAC policy. Type the last six characters
+   of the target serial manually, or the full serial if the suffix is ambiguous.
+   Press Enter, then wait for **Press and release BOOT now**. Press and release
+   **BOOT on the target** once within 30 seconds. To cancel, let the timer expire.
+5. A configured target is erased immediately after approval. A blank target
+   skips erasure. The device sets the chosen passphrase and FIDO PIN. Combined
+   backups also initialize development HMAC with PIN + BOOT, even if the source
+   uses a different policy. Legacy backups leave HMAC disabled.
+6. Keep the devices connected. The TUI initializes the encrypted drive (allow
+   several minutes), mounts it, copies the backup, remounts to compare SHA-256,
+   restores and checks the result automatically. The target authenticates the
+   backup during restore. Test login with only the target connected before
+   retiring the source.
 
-**If interrupted**, check the target's status. Reset and completed setup
-steps persist even if you cancel the final restore. If setup stopped during
-the first unlock, `Ctrl+R` on that error screen can reveal the temporary
-passphrase before you exit. After the new passphrase has been saved, use
-it and discard the temporary one. Avoid repeated guesses. When the target
-is already configured, you can retry with ordinary transfer. The source
-retains its keys throughout.
+If Linux needs more time to detect the new drive, leave the target unlocked.
+Press `r` on the mount error screen to retry. This keeps the encrypted transfer
+and restore secrets in memory and skips reset and PIN setup. Esc discards them.
+
+**If interrupted**, check Live status. Erasure and completed setup steps persist.
+Use your chosen passphrase once saved. The PUK is installed only during restore.
+If the new drive is ready, select the source and retry with **Transfer between
+devices** using the new target passphrase and disk PIN. Avoid another wipe.
 
 ## Guided restore on Linux
 

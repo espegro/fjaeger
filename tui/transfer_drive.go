@@ -13,18 +13,19 @@ import (
 // A transfer has a single source and a single destination. The encrypted
 // payload is held in memory until the final replacement is confirmed.
 type transferBackup struct {
-	source, target portInfo
-	status         Status
-	data           []byte
-	password       string
-	targetPass     string
+	source, target                    portInfo
+	status                            Status
+	data                              []byte
+	password                          string
+	targetPass, targetPUK, targetNode string
+	targetProfiles                    int
 }
 
 func (b *transferBackup) discard() {
 	clear(b.data)
 	b.data = nil
 	b.password = ""
-	b.targetPass = ""
+	b.targetPass, b.targetPUK, b.targetNode = "", "", ""
 }
 
 func (a restoreAccess) mounted(p portInfo) (restoreDrive, error) {
@@ -32,9 +33,11 @@ func (a restoreAccess) mounted(p portInfo) (restoreDrive, error) {
 	if err != nil || d.mount != "" {
 		return d, err
 	}
-	// The kernel may still be detecting the FAT volume after DISK UNLOCK.
-	for i := 0; i < 4; i++ {
-		err = a.mount(d)
+	// USB capacity, the FAT signature and the desktop mount can appear
+	// at different times. Recheck identity before each attempt, and accept
+	// an automount even if udisksctl returned an error.
+	deadline := time.Now().Add(20 * time.Second)
+	for attempt := 0; ; attempt++ {
 		current, e := a.locate(p)
 		if e != nil {
 			return restoreDrive{}, e
@@ -45,13 +48,20 @@ func (a restoreAccess) mounted(p portInfo) (restoreDrive, error) {
 		if current.mount != "" {
 			return current, nil
 		}
-		if err == nil {
+		if time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		if attempt%4 == 0 {
+			err = a.mount(current)
+			if errors.Is(err, errNoUDisks) {
+				return restoreDrive{}, err
+			}
+		} else {
+			time.Sleep(250 * time.Millisecond)
+		}
 	}
 	if err == nil {
-		err = errors.New("Cannot verify Linux mount")
+		err = fmt.Errorf("No Linux mount appeared for %s", d.node)
 	}
 	return restoreDrive{}, err
 }
@@ -222,7 +232,7 @@ func (a restoreAccess) export(source, target *Device, from, to portInfo, wipe, b
 	if (info.format == combined) != (status.HMAC == "enabled") {
 		return nil, errors.New("Source backup format does not match HMAC status")
 	}
-	return &transferBackup{source: from, target: to, status: status, data: data, password: pw}, nil
+	return &transferBackup{source: from, target: to, targetProfiles: dest.Profiles, status: status, data: data, password: pw}, nil
 }
 
 func temporarySecret() string {

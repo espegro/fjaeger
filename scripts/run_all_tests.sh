@@ -7,7 +7,7 @@ TEST_BUILD_DIR=$(mktemp -d /tmp/fjaeger-tests.XXXXXX)
 trap 'rm -rf -- "$TEST_BUILD_DIR"' EXIT
 
 TESTS=(
-    "test_console_access:tests/test_console_access.c:-Wl,--gc-sections:-ffunction-sections -Itests/usb_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"
+    "test_console_access:tests/test_console_access.c src/core/factory_confirm.c src/fido/hmac_presence.c:-Wl,--gc-sections:-ffunction-sections -Itests/usb_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"
     "test_msc_disk:tests/test_msc_disk.c:-Wl,--gc-sections:-ffunction-sections -Itests/usb_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"
     "test_msc_recovery:tests/test_msc_recovery.c src/core/keys.c src/core/crypto.c:-lmbedcrypto -Wl,--gc-sections:-ffunction-sections -DPICO_FLASH_SIZE_BYTES=16777216u -Itests/usb_stubs -Itests/stubs -Isrc/core -Isrc/fido -Isrc/usb -Isrc/led"
     "test_factory_confirm:tests/test_factory_confirm.c src/core/factory_confirm.c src/fido/hmac_presence.c::-Isrc/core -Isrc/fido"

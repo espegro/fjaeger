@@ -110,3 +110,76 @@ func TestNoWriteWhilePreviousCommandUnfinished(t *testing.T) {
 		t.Fatal("sent command while response incomplete")
 	}
 }
+
+type bootPort struct {
+	fakePort
+	chunks     []string
+	beforeRead func()
+}
+
+func (p *bootPort) Read(b []byte) (int, error) {
+	if p.beforeRead != nil {
+		p.beforeRead()
+	}
+	if len(p.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, p.chunks[0])
+	p.chunks[0] = p.chunks[0][n:]
+	if p.chunks[0] == "" {
+		p.chunks = p.chunks[1:]
+	}
+	return n, nil
+}
+
+func TestBootReplyFraming(t *testing.T) {
+	const ack = "OK factory reset complete; device unconfigured and locked"
+	for _, tc := range []struct {
+		cmd, request, result string
+		reject               bool
+	}{
+		{"FACTORY RESET YES", "Press and release BOOT within 30 seconds to confirm factory reset.", ack, false},
+		{"FACTORY RESET YES", "Press and release BOOT within 30 seconds to confirm factory reset.", "ERR factory reset cancelled", true},
+		{"HMAC init", "Press and release BOOT to confirm; development root is unprotected", "OK hmac policy saved (experimental development mode)", false},
+		{"HMAC DELETE abc", "Press and release BOOT to delete this hmac credential", "ERR hmac configuration cancelled", true},
+	} {
+		for _, middle := range []string{"", prompt} {
+			request := tc.cmd + "\r\n" + tc.request + "\r\n"
+			final := tc.result + "\r\n" + prompt
+			raw := request + middle + final
+			// Include every split inside both the request and intermediate prompt.
+			for i := 1; i < len(raw); i++ {
+				p := &bootPort{chunks: []string{raw[:i], raw[i:]}}
+				calls := 0
+				d := Device{port: p, onBoot: func(line string) {
+					if line != tc.request {
+						t.Fatalf("wrong request %q", line)
+					}
+					calls++
+				}}
+				reply, err := d.Exec(tc.cmd)
+				if (err != nil) != tc.reject || reply != tc.result || p.writes != 1 || calls != 1 || d.bootDeadline.Load() != nil {
+					t.Fatalf("cmd=%q split=%d middle=%q reply=%q err=%v writes=%d notifications=%d", tc.cmd, i, middle, reply, err, p.writes, calls)
+				}
+			}
+		}
+	}
+}
+
+func TestBootCountdownOnlyWhileRequested(t *testing.T) {
+	p := &bootPort{chunks: []string{"FACTORY RESET YES\r\nPress and release BOOT within 30 seconds.\r\n" + prompt, "ERR factory reset cancelled\r\n" + prompt}}
+	d := &Device{port: p}
+	m := model{device: d, port: portInfo{serial: "target02"}, screen: scrWipe, wipe: wipeWizard{phase: wipeReset}, restore: restoreWizard{transfer: &transferBackup{}}}
+	if strings.Contains(m.View(), "BOOT now") {
+		t.Fatal("too early")
+	}
+	shown := false
+	p.beforeRead = func() {
+		if len(p.chunks) == 1 {
+			shown = strings.Contains(m.View(), "BOOT now") && strings.Contains(m.bootInstruction(), "target02")
+		}
+	}
+	if _, err := d.Exec("FACTORY RESET YES"); err == nil || !shown || m.bootInstruction() != "" {
+		t.Fatal("incorrect confirmation window")
+	}
+}

@@ -51,7 +51,7 @@
 
 #define PROMPT "fjaeger> "
 
-static char line[LINE_MAX];
+static char line[128]; /* TRANSFER carries both passphrase and FIDO PIN. */
 static size_t line_len = 0;
 static bool was_connected = false;
 static bool last_was_cr = false;
@@ -260,7 +260,7 @@ static char inline_echo(const char *prefix, size_t len, char c) {
         const char *token = prefix + start;
         if (!word && n == 4 && !strncasecmp(token, "disk", n)) continue;
         static const char *const secrets[] = {
-            "unlock", "unlockpuk", "puk", "setpin", "setpass", "backup", "restore", "unblock"
+            "unlock", "unlockpuk", "puk", "setpin", "setpass", "backup", "restore", "unblock", "transfer"
         };
         for (size_t j = 0; j < sizeof(secrets) / sizeof(secrets[0]); j++)
             if (n == strlen(secrets[j]) && !strncasecmp(token, secrets[j], n)) return '*';
@@ -339,6 +339,7 @@ static void cmd_help(void) {
     outln("");
     outln("  RESET                      reboot the device");
     outln("  RESET BOOTSEL              reboot into the USB bootloader for flashing");
+    outln("  TRANSFER                   check support for BOOT-confirmed target setup");
     outln("  FACTORY RESET YES          erase all keys and settings after BOOT confirmation");
     outln("");
     outln("Most settings and profile changes require the device to be unlocked.");
@@ -961,6 +962,81 @@ static void cmd_reset(const char *arg) {
     while (1) tight_loop_contents();
 }
 
+/* BOOT authorizes one immutable setup request. No authorization survives
+ * the command, and no later console command can consume it. */
+typedef struct {
+    bool active, blank, hmac;
+    uint32_t epoch;
+    char pass[65], pin[33];
+} transfer_setup_t;
+static transfer_setup_t setup;
+
+static void clear_setup(void) {
+    fj_secure_zero(&setup, sizeof(setup));
+}
+
+static bool parse_setup(char *rest, transfer_setup_t *req) {
+    char *mode = next_token(&rest);
+    char *yes = next_token(&rest);
+    char *policy = next_token(&rest);
+    char *pass = next_token(&rest);
+    char *pin = next_token(&rest);
+    if (!mode || !yes || !policy || !pass || !pin || next_token(&rest) ||
+        (strcasecmp(mode, "reset") && strcasecmp(mode, "blank")) ||
+        strcasecmp(yes, "yes") ||
+        (strcasecmp(policy, "hmac") && strcasecmp(policy, "keys")) ||
+        strlen(pass) < 8 || strlen(pass) >= sizeof(req->pass) ||
+        strlen(pin) < 4 || strlen(pin) >= sizeof(req->pin)) return false;
+    req->blank = !strcasecmp(mode, "blank");
+    req->hmac = !strcasecmp(policy, "hmac");
+    strcpy(req->pass, pass);
+    strcpy(req->pin, pin);
+    req->active = true;
+    return true;
+}
+
+static bool setup_allowed(void) {
+    if (setup.active && setup.blank)
+        return fj_state_get() == FJ_STATE_LOCKED && !fj_state_pin_configured() &&
+               !fj_state_ctap2_pin_configured() && !fj_hmac_runtime_enabled() &&
+               !fj_msc_has_pin() && !fj_keys_puk_configured();
+    return fj_state_get() == FJ_STATE_UNLOCKED;
+}
+
+static void cmd_transfer(char *rest) {
+    if (!*rest) { outln("OK transfer v1"); return; }
+    if (!parse_setup(rest, &setup) || !setup_allowed() ||
+        !fj_factory_confirm_begin(&factory_confirmation, true, tud_cdc_connected(),
+            fj_u2f_presence_pending(), fj_state_session_epoch(), fj_boot_button_pressed(),
+            to_ms_since_boot(get_absolute_time()))) {
+        clear_setup();
+        outln("ERR invalid transfer request or target state");
+        return;
+    }
+    fj_led_set_presence_waiting(true);
+    outln(setup.blank ? "Initialize blank target." : "WARNING: erase all target keys and disk access.");
+    if (setup.hmac) outln("Initialize development HMAC with PIN + BOOT.");
+    outln("Press and release BOOT within 30 seconds to approve transfer setup.");
+}
+
+/* Continue cooperative KDF work without accepting another command. */
+static bool continue_setup(void) {
+    bool ok = state_job.result == FJ_RES_OK &&
+              setup.epoch == fj_state_session_epoch();
+    if (ok && state_job.kind == FJ_JOB_SETPASS) {
+        fj_state_job_start(&state_job, FJ_JOB_UNLOCK, setup.pass, NULL, NULL);
+        return true;
+    }
+    ok = ok && state_job.kind == FJ_JOB_UNLOCK && fj_state_set_ctap2_pin(setup.pin);
+    if (ok && setup.hmac)
+        ok = fj_hmac_runtime_provision_development(true, fj_boot_button_pressed(),
+                                                  to_ms_since_boot(get_absolute_time()));
+    clear_setup();
+    if (!ok) fj_state_lock();
+    outln(ok ? "OK transfer setup complete" : "ERR transfer setup interrupted; check target");
+    return false;
+}
+
 static void cmd_factory(char *rest) {
     char *action=next_token(&rest);
     char *yes=next_token(&rest);
@@ -1196,6 +1272,8 @@ static void dispatch(char *cmdline) {
         cmd_restore(password,passphrase,puk);
     } else if (strcasecmp(tok, "reset") == 0) {
         cmd_reset(next_token(&p));
+    } else if (strcasecmp(tok, "transfer") == 0) {
+        cmd_transfer(p);
     } else if (strcasecmp(tok, "factory") == 0) {
         cmd_factory(p);
     } else {
@@ -1215,23 +1293,44 @@ void fj_console_init(void) {
     clear_line();
 }
 
+/* Deferred actions own the console until their final result and prompt.
+ * Returning here also keeps pipelined input out of the confirmation window. */
+static bool console_action_pending(void) {
+    return job_active || factory_confirmation.presence.active ||
+           hmac_change_pending || presence_auto_pending;
+}
+
+static void poll_factory(void) {
+    uint32_t now=to_ms_since_boot(get_absolute_time());
+    fj_factory_confirm_result_t result=fj_factory_confirm_poll(&factory_confirmation,
+        setup_allowed(),tud_cdc_connected(),fj_u2f_presence_pending(),
+        fj_state_session_epoch(),fj_boot_button_pressed(),now);
+    if (result==FJ_FACTORY_CONFIRM_CANCELLED) {
+        if (!fj_u2f_presence_pending()) fj_led_set_presence_waiting(false);
+        clear_setup();
+        outln("ERR factory reset cancelled");
+        if (tud_cdc_connected()) out(PROMPT);
+    } else if (result==FJ_FACTORY_CONFIRM_APPROVED) {
+        fj_led_set_presence_waiting(false);
+        /* Wipe failures halt here; boot recovery resumes the journal. */
+        if (setup.active) {
+            if (!setup.blank) fj_state_factory_reset();
+            outln("BOOT approved. Preparing target.");
+            setup.epoch = fj_state_session_epoch();
+            fj_state_job_start(&state_job, FJ_JOB_SETPASS, setup.pass, NULL, NULL);
+            job_active = true;
+            job_is_disk = false;
+            return;
+        }
+        fj_state_factory_reset();
+        outln("OK factory reset complete; device unconfigured and locked");
+        out(PROMPT);
+    }
+}
+
 void fj_console_task(void) {
     if (factory_confirmation.presence.active) {
-        uint32_t now=to_ms_since_boot(get_absolute_time());
-        fj_factory_confirm_result_t result=fj_factory_confirm_poll(&factory_confirmation,
-            fj_state_get()==FJ_STATE_UNLOCKED,tud_cdc_connected(),fj_u2f_presence_pending(),
-            fj_state_session_epoch(),fj_boot_button_pressed(),now);
-        if (result==FJ_FACTORY_CONFIRM_CANCELLED) {
-            if (!fj_u2f_presence_pending()) fj_led_set_presence_waiting(false);
-            outln("ERR factory reset cancelled");
-            if (tud_cdc_connected()) out(PROMPT);
-        } else if (result==FJ_FACTORY_CONFIRM_APPROVED) {
-            fj_led_set_presence_waiting(false);
-            /* Wipe failures halt here; boot recovery resumes the journal. */
-            fj_state_factory_reset();
-            outln("OK factory reset complete; device unconfigured and locked");
-            out(PROMPT);
-        }
+        poll_factory();
         return;
     }
     if (hmac_change_pending) {
@@ -1264,6 +1363,7 @@ void fj_console_task(void) {
             fj_u2f_presence_pending() || now - presence_auto_started >= 30000u) {
             presence_auto_pending = false;
             outln("ERR presence change cancelled");
+            if (tud_cdc_connected()) out(PROMPT);
         } else if (fj_boot_button_pressed()) {
             presence_release_seen = false;
         } else if (!presence_release_seen) {
@@ -1290,6 +1390,10 @@ void fj_console_task(void) {
         if (was_connected) {
             if (job_active && !job_is_disk) fj_state_job_cancel(&state_job);
             if (job_active && job_is_disk) fj_disk_job_cancel(&disk_job);
+            if (setup.active) {
+                clear_setup();
+                fj_state_lock();
+            }
             job_active = job_is_disk = false;
             pending_secret = SEC_NONE;
             secret_confirm_phase = last_was_cr = discard_line = false;
@@ -1308,7 +1412,11 @@ void fj_console_task(void) {
         bool done = job_is_disk ? !fj_disk_job_step(&disk_job)
                                 : !fj_state_job_step(&state_job);
         if (done) {
-            job_print_result();
+            if (setup.active) {
+                if (continue_setup()) return;
+            } else {
+                job_print_result();
+            }
             job_active = false;
             out(PROMPT);
         }
@@ -1390,16 +1498,19 @@ void fj_console_task(void) {
             echo_char('\r'); echo_char('\n');
             if (line_len > 0) {
                 line[line_len] = '\0';
-                dispatch(line);
+                if (line_len >= LINE_MAX && strncasecmp(line, "transfer ", 9))
+                    outln("ERR command too long");
+                else
+                    dispatch(line);
                 line_len = 0;
                 clear_line();
             }
-            if (job_active) return;
-            if (!job_active && pending_secret == SEC_NONE) out(PROMPT);
+            if (console_action_pending()) return;
+            if (pending_secret == SEC_NONE) out(PROMPT);
         } else if (c == 0x08) {
             last_was_cr = false;
             if (line_len > 0) { line_len--; echo_erase(); }
-        } else if (line_len < LINE_MAX - 1) {
+        } else if (line_len < sizeof(line) - 1) {
             last_was_cr = false;
             echo_char(inline_echo(line, line_len, c));
             line[line_len++] = c;

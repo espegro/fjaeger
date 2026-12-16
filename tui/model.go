@@ -650,8 +650,8 @@ func (m model) submit(cmd string) (tea.Model, tea.Cmd) {
 		m.resetAfter = true
 		return m, m.resetDevice(cmd)
 	}
-	if strings.HasPrefix(cmd, "HMAC ") || cmd == "FACTORY RESET YES" {
-		m.output = "Waiting for device. If requested, press and release BOOT within 30 seconds."
+	if (strings.HasPrefix(cmd, "HMAC ") && cmd != "HMAC LIST") || cmd == "FACTORY RESET YES" {
+		m.output = "Wait for the BOOT countdown. Keep the button released."
 	}
 	if cmd == "DISK FORMAT YES" || strings.HasPrefix(cmd, "DISK SETPIN ") {
 		m.output = "Preparing drive. This may take several minutes. Keep the device connected."

@@ -139,16 +139,33 @@ func (d restoreDrive) inspect() (backupInfo, error) {
 	return inspectBackup(data)
 }
 
+var errNoUDisks = errors.New("Install udisksctl from UDisks2 to mount and unmount the drive.")
+
 func (d restoreDrive) unmount() error     { return d.volumeCommand("unmount") }
 func (d restoreDrive) mountVolume() error { return d.volumeCommand("mount") }
 func (d restoreDrive) volumeCommand(action string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := exec.LookPath("udisksctl"); err != nil {
-		return errors.New("Restore needs udisksctl from UDisks2 to unmount this drive.")
+		return errNoUDisks
 	}
-	if err := exec.CommandContext(ctx, "udisksctl", action, "-b", d.node, "--no-user-interaction").Run(); err != nil {
-		return fmt.Errorf("Cannot %s %s. Close files and file manager windows, check udisksctl and retry.", action, d.node)
+	if out, err := exec.CommandContext(ctx, "udisksctl", action, "-b", d.node, "--no-user-interaction").CombinedOutput(); err != nil {
+		detail := strings.Join(strings.Fields(string(out)), " ")
+		detail = strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 || r == 0x9b {
+				return -1
+			}
+			return r
+		}, detail)
+		if ctx.Err() != nil {
+			detail = "UDisks timed out"
+		} else if detail == "" {
+			detail = err.Error()
+		}
+		if action == "unmount" {
+			detail += "\nClose files and file manager windows on this drive."
+		}
+		return fmt.Errorf("Cannot %s %s. %s", action, d.node, detail)
 	}
 	return nil
 }

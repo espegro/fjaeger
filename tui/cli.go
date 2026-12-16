@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -14,6 +15,7 @@ func cliRun(port string, args []string) error {
 		return err
 	}
 	defer dev.Disconnect()
+	dev.onBoot = func(line string) { fmt.Fprintln(os.Stderr, line) }
 
 	reply, err := dev.Exec(cmd)
 	if err != nil {

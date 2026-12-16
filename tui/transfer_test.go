@@ -47,20 +47,35 @@ func (p *transferPort) Write(line []byte) (int, error) {
 			flag := map[bool]string{false: "unset", true: "set"}
 			reply += fmt.Sprintf("\r\npassphrase: %s\r\ndisk_pin: %s\r\nctap_pin: %s", flag[!p.blank], flag[p.disk || p.restored], flag[p.pin])
 		}
-	case cmd == "FACTORY RESET YES":
-		p.resets++
-		if !p.unlocked || p.mounted || p.cancelReset {
+	case cmd == "TRANSFER" && p.modern:
+		reply = "OK transfer v1"
+	case strings.HasPrefix(cmd, "TRANSFER "):
+		mode := "RESET"
+		if p.blank {
+			mode = "BLANK"
+		} else {
+			p.resets++
+		}
+		if (!p.unlocked && !p.blank) || p.mounted || p.cancelReset {
 			reply = "ERR factory reset cancelled"
 			break
 		}
+		prefix := "TRANSFER " + mode + " YES "
+		if cmd != prefix+"KEYS new-pass 4567" && cmd != prefix+"HMAC new-pass 4567" {
+			break
+		}
 		p.lock()
-		p.pin, p.hmac, p.blank = false, false, true
-		reply = "WARNING: deletes all keys.\r\nPress and release BOOT within 30 seconds.\r\nOK factory reset complete; device unconfigured and locked"
-	case strings.HasPrefix(cmd, "SETPASS ") && (p.blank || p.unlocked):
 		p.passWrites++
-		p.blank = false
-		p.targetPass = strings.TrimPrefix(cmd, "SETPASS ")
-		reply = "OK unlock passphrase set"
+		p.targetPass = "new-pass"
+		p.blank, p.pin, p.hmac = false, false, false
+		if p.failUnlock {
+			reply = "ERR setup failed"
+			break
+		}
+		p.unlocked, p.pin = true, true
+		p.hmac = strings.Contains(cmd, " HMAC ")
+		p.policy = "pin-button"
+		reply = "Press and release BOOT within 30 seconds.\r\nBOOT approved. Preparing target.\r\nOK transfer setup complete"
 	case cmd == "DISK SETPIN 7654" && p.unlocked && !p.failDisk:
 		p.disk = true
 		reply = "OK disk pin set"
@@ -84,7 +99,7 @@ func (p *transferPort) Write(line []byte) (int, error) {
 	case cmd == "HMAC init" && p.pin && !p.hmac:
 		p.hmac = true
 		p.policy = "pin-button"
-		reply = "Press and release BOOT\r\nOK hmac policy saved (experimental development mode)"
+		reply = "Press and release BOOT\r\n" + prompt + "OK hmac policy saved (experimental development mode)"
 	case strings.HasPrefix(cmd, "BACKUP ") && p.disk && !p.mounted:
 		p.exports++
 		p.password = strings.TrimPrefix(cmd, "BACKUP ")
@@ -160,7 +175,7 @@ func transferPress(t *testing.T, m *model, keys ...any) {
 	t.Helper()
 	cmd := press(m, keys...)
 	for i := 0; cmd != nil; i++ {
-		if i > 5 {
+		if i > 9 {
 			t.Fatal("unexpected command loop")
 		}
 		next, follow := m.Update(cmd())

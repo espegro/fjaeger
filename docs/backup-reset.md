@@ -36,11 +36,18 @@ not on replacement hardware; verify recovery before relying on it.
 The [Linux TUI](../tui/README.md#transfer-between-two-devices-on-linux)
 can transfer directly between attached devices. Ordinary transfer keeps the
 target drive and existing PINs. [Wipe & transfer](../tui/README.md#wipe--transfer)
-also accepts a blank target. On a configured target it requires unlock,
-typed serial confirmation and a physical BOOT press before factory reset.
-It then initializes a fresh drive and new PINs. Save target files and recovery
-keys separately before choosing this option. Cancelling restore after reset
-cannot recover the old target data.
+also accepts a blank target. Update the target firmware first. After unlock
+and automatic export the TUI asks for all four new codes and the last six
+characters of the target serial (full serial on collision). One physical
+BOOT press on the target approves setup. A configured target is erased.
+Save target files and independent recovery keys before starting.
+
+The TUI probes with `TRANSFER` and expects `OK transfer v1`. The firmware
+binds approval to one request with a fixed mode (blank or reset), passphrase,
+FIDO PIN and optional development HMAC initialization with PIN + BOOT.
+No subsequent command inherits BOOT approval. The TUI then initializes the
+disk and runs restore automatically. Interrupting this process after approval
+cannot recover erased data. Ordinary HMAC changes still require BOOT.
 
 ## Factory reset
 

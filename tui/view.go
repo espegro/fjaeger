@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -194,11 +195,11 @@ func (m model) viewPrompt() string {
 	if m.confirm {
 		if strings.HasPrefix(a.build(nil), "HMAC ") {
 			b.WriteString("  Changing policy can change the derived LUKS key. Keep recovery access.\n")
-			b.WriteString("  Press and release BOOT after confirming.\n\n")
+			b.WriteString("  After confirming, wait for the BOOT countdown.\n\n")
 		}
 		if strings.HasPrefix(a.label, "FACTORY RESET") {
 			b.WriteString(errStyle.Render("  Erases credentials, PINs, PUK and the disk key. Disk data becomes inaccessible.\n"))
-			b.WriteString("  Press and release BOOT after confirming.\n\n")
+			b.WriteString("  After confirming, wait for the BOOT countdown.\n\n")
 		}
 		b.WriteString("  " + errStyle.Render("Confirm? ") + selStyle.Render("(y/N)") + "\n\n")
 		b.WriteString(tip("y to proceed, any other key to cancel"))
@@ -231,6 +232,28 @@ func (m model) viewPrompt() string {
 	return headerBar(m) + "\n\n" + b.String()
 }
 
+func (m model) bootInstruction() string {
+	if m.device == nil {
+		return ""
+	}
+	until := m.device.bootDeadline.Load()
+	if until == nil {
+		return ""
+	}
+	left := time.Until(*until)
+	if left <= 0 {
+		return "Time is up. Do not press BOOT. Waiting for the device result…"
+	}
+	target := m.port.serial
+	if target == "" {
+		target = m.port.path
+	}
+	seconds := (left + time.Second - 1) / time.Second
+	return selStyle.Render(fmt.Sprintf("  Press and release BOOT now  ·  %d s  ", seconds)) +
+		"\nOn device " + target + ", press once and release. Do not hold it down." +
+		"\nAlready pressed? Wait for the result. To cancel, let the timer expire."
+}
+
 func (m model) viewShow() string {
 	var b strings.Builder
 	if m.cur.label != "" {
@@ -238,6 +261,8 @@ func (m model) viewShow() string {
 	}
 	if m.err != nil {
 		b.WriteString(errStyle.Render("Error: "+m.err.Error()) + "\n\n")
+	} else if hint := m.bootInstruction(); m.waitingConfirmation && hint != "" {
+		b.WriteString(hint)
 	} else {
 		b.WriteString(m.truncateOutput())
 	}
@@ -271,6 +296,9 @@ func (m model) viewConsole() string {
 		b.WriteString(l + "\n")
 	}
 	b.WriteString(strings.Repeat("─", m.widthAtLeast(40)) + "\n")
+	if hint := m.bootInstruction(); hint != "" {
+		b.WriteString(hint + "\n")
+	}
 	b.WriteString("> " + consoleDisplay(m.consoleInput) + "▌\n")
 	b.WriteString(tip("type a raw command (e.g. HELP) · Enter send · Esc back"))
 	return headerBar(m) + "\n\n" + b.String()

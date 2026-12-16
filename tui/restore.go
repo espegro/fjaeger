@@ -321,16 +321,24 @@ func (m model) finishRestore(r restoreReply) (tea.Model, tea.Cmd) {
 	}
 	b := m.restore.transfer
 	m.restore = restoreWizard{step: r.step, drive: r.drive, backup: r.backup, transfer: b}
+	if b != nil && b.targetPass != "" && r.err == nil && r.step != restoreDone {
+		// Only a completed BOOT-confirmed setup may bypass interactive restore.
+		if r.step != restoreSecrets || b.targetNode != r.drive.node || b.targetPUK == "" ||
+			(r.backup.format == combined && r.status.HMACPolicy != "pin-button") {
+			r.err = errors.New("Target setup changed. Automatic restore stopped.")
+		} else {
+			m.status, m.statusOK = r.status, true
+			m.restore.values = [3]string{b.password, b.targetPass, b.targetPUK}
+			b.targetPass, b.targetPUK = "", ""
+			return m.runRestore(restoreApply)
+		}
+	}
 	if b != nil {
 		if r.err != nil || r.step == restoreDone {
 			b.discard()
 		} else if r.step == restoreSecrets {
 			m.restore.field = 1
 			m.restore.values[0] = b.password
-			if b.targetPass != "" {
-				m.restore.field = 3
-				m.restore.values[1] = b.targetPass
-			}
 		}
 	}
 	if r.status.State == "locked" || r.status.State == "unlocked" {
@@ -475,7 +483,11 @@ func (m model) viewRestore() string {
 		case restorePIN:
 			b.WriteString("Saving FIDO PIN…")
 		case restoreInit:
-			b.WriteString("Press and release BOOT within 30 seconds to initialize HMAC.")
+			if hint := m.bootInstruction(); hint != "" {
+				b.WriteString("Initialize HMAC · separate confirmation\n\n" + hint)
+			} else {
+				b.WriteString("Wait for the HMAC countdown. Keep BOOT released.")
+			}
 		case restoreApply:
 			if w.transfer != nil {
 				b.WriteString("Copying, verifying and restoring. Keep the target connected.")
@@ -488,7 +500,7 @@ func (m model) viewRestore() string {
 	help := "Enter back"
 	switch w.step {
 	case restoreInit:
-		b.WriteString("This backup needs HMAC. Initialize it with PIN + BOOT?\nThe development root is stored in flash. Setup persists if cancelled.\nPress and release BOOT after confirming.")
+		b.WriteString("This backup needs HMAC. Initialize it with PIN + BOOT?\nThe development root is stored in flash. Setup persists if cancelled.\nAfter confirming, wait for the BOOT countdown.")
 		help = "y initialize HMAC · n/Esc cancel"
 	case restorePIN, restoreSecrets:
 		var label string
@@ -499,11 +511,7 @@ func (m model) viewRestore() string {
 		} else {
 			label = restoreFields[w.field]
 			if w.transfer != nil {
-				if w.transfer.targetPass != "" {
-					fmt.Fprintf(&b, "Target passphrase already set. Choose a PUK of 8–%d bytes, no spaces.\n", 85-len(w.transfer.password)-len(w.transfer.targetPass))
-				} else {
-					fmt.Fprintf(&b, "Choose target secrets. No spaces, 8+ bytes each, %d bytes total.\n", 85-len(w.transfer.password))
-				}
+				fmt.Fprintf(&b, "Choose target secrets. No spaces, 8+ bytes each, %d bytes total.\n", 85-len(w.transfer.password))
 			} else {
 				b.WriteString("8–64 bytes each, no spaces · 85 bytes total for all three secrets\n")
 			}
