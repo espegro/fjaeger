@@ -72,6 +72,41 @@ back. Press `d` to switch devices or `q` to quit from Home or a group.
   Factory reset requires an unlocked device, confirmation and a fresh BOOT
   press and release.
 
+## Transfer between two devices on Linux
+
+Connect both Fjaegers. Each needs a distinct USB serial number, a device
+passphrase and a disk PIN. Run **Guided setup** first on a blank target.
+The wizard uses UDisks2 (`udisksctl`) to mount and unmount both FAT drives.
+Close file manager windows and save any existing `FJAEGER.BAK` elsewhere.
+Transfer stops if either drive contains a backup.
+
+1. Connect to the **source** in the TUI. Choose **Backup & restore →
+   Transfer between devices** and select the **target** by serial number.
+   Enter the current passphrase and disk PIN for each device when prompted.
+2. Confirm export with `y`. The TUI creates an encrypted backup using a
+   random one-time password, reads it into memory and locks the source.
+   The firmware removes the temporary file on lock. The TUI switches to the
+   target. No backup file is saved on the computer.
+3. Follow the target setup prompts. If HMAC is needed, set a missing FIDO
+   PIN and confirm HMAC initialization with BOOT. These changes persist
+   even if you cancel. The TUI displays both HMAC policies and leaves the
+   target policy in place. A legacy source cannot replace an initialized
+   HMAC store.
+4. Enter and confirm the target's new passphrase and recovery PUK. Each needs
+   at least 8 bytes, with no spaces. The console allows 63 bytes in total
+   for them after reserving space for the generated backup password.
+5. Check the serial numbers before pressing `y` to replace the target keys.
+   The TUI copies the encrypted file, remounts the target to verify its
+   SHA-256 digest, then unmounts it before restore. It checks the firmware
+   reply, profile count, active profile and, when present, HMAC credential
+   count. Successful transfer leaves both devices locked.
+
+Disk files, disk keys, disk PINs and FIDO PINs stay local to each device.
+Test the restored credentials with the original disconnected. After cancellation
+or failure check both lock states. If cleanup failed, close any open files,
+unmount the affected drive and lock the device to remove its temporary backup.
+Keep it powered until pending writes finish.
+
 ## Guided restore on Linux
 
 1. Unlock the target device and its encrypted drive. Mount the drive in

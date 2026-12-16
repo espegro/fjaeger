@@ -23,14 +23,15 @@ const (
 )
 
 type restoreWizard struct {
-	step    restoreStep
-	busy    bool
-	drive   restoreDrive
-	backup  backupInfo
-	field   int
-	input   string
-	values  [3]string
-	problem string
+	transfer *transferBackup
+	step     restoreStep
+	busy     bool
+	drive    restoreDrive
+	backup   backupInfo
+	field    int
+	input    string
+	values   [3]string
+	problem  string
 }
 
 type restoreReply struct {
@@ -104,7 +105,15 @@ func restorePrerequisites(dev *Device, s Status, b backupInfo) (restoreStep, err
 	return restoreSecrets, nil
 }
 
+func (m model) driveAccess() restoreAccess {
+	if m.drives.locate != nil {
+		return m.drives
+	}
+	return restoreAccess{locate: locateDrive, unmount: restoreDrive.unmount, mount: restoreDrive.mountVolume}
+}
+
 type restoreAccess struct {
+	mount   func(restoreDrive) error
 	locate  func(portInfo) (restoreDrive, error)
 	unmount func(restoreDrive) error
 }
@@ -118,9 +127,9 @@ func (m model) runRestore(step restoreStep) (tea.Model, tea.Cmd) {
 	m.restore.values = [3]string{}
 	m.restore.input = ""
 	m.restore.field = 0
-	dev, port, expected := m.device, m.port, m.status
+	dev, port, expected, drives := m.device, m.port, m.status, m.driveAccess()
 	return m, m.deviceCmd(func() tea.Msg {
-		return op.execute(dev, port, expected, restoreAccess{locateDrive, restoreDrive.unmount})
+		return op.execute(dev, port, expected, drives)
 	})
 }
 
@@ -137,11 +146,34 @@ func (w restoreWizard) execute(dev *Device, port portInfo, expected Status, acce
 	if r.err != nil {
 		return
 	}
-	r.backup, r.err = r.drive.inspect()
+	if b := w.transfer; b != nil {
+		if b.target != port || !distinctDevices(b.source, port) {
+			r.err = errors.New("Wrong transfer target")
+			return
+		}
+		if w.step == restoreApply {
+			fresh, err := access.freshMount(port)
+			if err != nil {
+				r.err = err
+				return
+			}
+			if fresh.node != r.drive.node {
+				r.err = errors.New("Target drive changed before transfer")
+				return
+			}
+			r.drive = fresh
+		}
+		if r.err = r.drive.requireEmptySlot(); r.err != nil {
+			return
+		}
+		r.backup, r.err = inspectBackup(b.data)
+	} else {
+		r.backup, r.err = r.drive.inspect()
+	}
 	if r.err != nil {
 		return
 	}
-	if w.step != restoreCheck && (r.drive != w.drive || r.backup != w.backup) {
+	if w.step != restoreCheck && (r.drive.node != w.drive.node || (w.transfer == nil && r.drive.mount != w.drive.mount) || r.backup != w.backup) {
 		r.err = errors.New("Drive or backup changed. Restart restore and check the target.")
 		return
 	}
@@ -164,12 +196,29 @@ func (w restoreWizard) execute(dev *Device, port portInfo, expected Status, acce
 			r.err = errors.New("Restore exceeds the 95-byte console limit.")
 			return
 		}
-		if r.err = access.unmount(r.drive); r.err != nil {
-			return
-		}
-		current, err := access.locate(port)
-		if err != nil || current.node != r.drive.node || current.mount != "" {
-			r.err = errors.New("Could not verify unmount. Restore was not sent.")
+		if b := w.transfer; b != nil {
+			if b.password == "" || b.password != w.values[0] {
+				r.err = errors.New("Transfer session expired")
+				return
+			}
+			owned, err := access.stage(b, r.drive, r.backup)
+			if owned {
+				defer func() {
+					if r.step == restoreDone && r.status.State == "locked" && !r.status.FlushPending {
+						return
+					}
+					if e := access.cleanup(dev, port, r.drive.node); e != nil {
+						r.err = errors.Join(r.err, fmt.Errorf("Check the target lock and temporary backup: %w", e))
+					} else {
+						r.status.State, r.status.Disk = "locked", "locked"
+					}
+				}()
+			}
+			if err != nil {
+				r.err = err
+				return
+			}
+		} else if r.err = access.detach(port, r.drive); r.err != nil {
 			return
 		}
 		// The device may have auto-locked while Linux flushed the volume.
@@ -181,7 +230,9 @@ func (w restoreWizard) execute(dev *Device, port portInfo, expected Status, acce
 		}
 		reply, err := dev.Exec(cmd)
 		if err != nil {
-			if reply == "ERR failed" {
+			if reply == "ERR failed" && w.transfer != nil {
+				r.err = errors.New("Target rejected the transfer. Check device compatibility and restart from the source.")
+			} else if reply == "ERR failed" {
 				r.err = errors.New("Restore rejected. Check the backup password and file integrity.\nMount the drive again before retrying.")
 			} else if strings.HasPrefix(reply, "ERR ") {
 				r.err = err
@@ -205,6 +256,11 @@ func (w restoreWizard) execute(dev *Device, port portInfo, expected Status, acce
 			return
 		}
 		r.status = after
+		if b := w.transfer; b != nil && (after.Profile != b.status.Profile || after.Profiles != b.status.Profiles ||
+			(isCombined && after.HMACCreds != b.status.HMACCreds)) {
+			r.err = errors.New("Restore accepted, but profile or HMAC counts differ. Check both devices before use.")
+			return
+		}
 		r.step = restoreDone
 		return
 	}
@@ -263,7 +319,16 @@ func (m model) finishRestore(r restoreReply) (tea.Model, tea.Cmd) {
 	if m.screen != scrRestore || !m.restore.busy {
 		return m, nil
 	}
-	m.restore = restoreWizard{step: r.step, drive: r.drive, backup: r.backup}
+	b := m.restore.transfer
+	m.restore = restoreWizard{step: r.step, drive: r.drive, backup: r.backup, transfer: b}
+	if b != nil {
+		if r.err != nil || r.step == restoreDone {
+			b.discard()
+		} else if r.step == restoreSecrets {
+			m.restore.field = 1
+			m.restore.values[0] = b.password
+		}
+	}
 	if r.status.State == "locked" || r.status.State == "unlocked" {
 		m.status = r.status
 		m.statusOK = true
@@ -283,16 +348,22 @@ func (m model) updateRestore(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if k.Type == tea.KeyCtrlC {
+		if w.transfer != nil {
+			w.transfer.discard()
+		}
 		return m, tea.Quit
 	}
 	if k.Type == tea.KeyEsc || ((w.step == restoreDone || w.step == restoreFailed) && k.Type == tea.KeyEnter) {
+		if w.transfer != nil {
+			w.transfer.discard()
+		}
 		m.restore = restoreWizard{}
 		m.screen = scrMain
 		return m, m.fetchStatus()
 	}
 	switch w.step {
 	case restoreFailed:
-		if k.String() == "r" {
+		if w.transfer == nil && k.String() == "r" {
 			return m.runRestore(restoreCheck)
 		}
 	case restoreInit, restoreConfirm:
@@ -367,11 +438,26 @@ func (m model) updateRestore(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m model) viewRestore() string {
 	w := m.restore
 	var b strings.Builder
-	b.WriteString(headerBar(m) + "\n\n" + titleStyle.Render("Backup & restore  /  Restore") + "\n\n")
+	if t := w.transfer; t != nil {
+		b.WriteString(headerBar(m) + "\n\n" + titleStyle.Render("Transfer  /  Restore to target") + "\n")
+		fmt.Fprintf(&b, "  Locked source %s  →  Target %s\n", t.source.serial, t.target.serial)
+		if t.status.HMAC == "enabled" {
+			fmt.Fprintf(&b, "  Source policy %s\n", t.status.HMACPolicy)
+		}
+	} else {
+		b.WriteString(headerBar(m) + "\n\n" + titleStyle.Render("Backup & restore  /  Restore") + "\n\n")
+	}
 	if w.backup.format != "" {
 		fmt.Fprintf(&b, "  FJAEGER.BAK   %s\n  Target        %s   %s\n", w.backup.format, m.port.serial, w.drive.node)
 		if w.backup.format == combined {
-			fmt.Fprintf(&b, "  HMAC policy   %s  ·  source policy is absent from backups\n", statusOrUnknown(m.status.HMACPolicy))
+			if w.transfer != nil {
+				fmt.Fprintf(&b, "  Target policy %s\n", statusOrUnknown(m.status.HMACPolicy))
+				if m.status.HMAC == "enabled" && m.status.HMACPolicy != w.transfer.status.HMACPolicy {
+					b.WriteString(errStyle.Render("  Different policies. Review HMAC & LUKS before relying on this target.") + "\n")
+				}
+			} else {
+				fmt.Fprintf(&b, "  HMAC policy   %s  ·  source policy is absent from backups\n", statusOrUnknown(m.status.HMACPolicy))
+			}
 			if m.status.HMACPolicy == "auto" || m.status.HMACPolicy == "armed" {
 				b.WriteString(errStyle.Render("  This target allows HMAC use without a PIN.") + "\n")
 			}
@@ -387,7 +473,11 @@ func (m model) viewRestore() string {
 		case restoreInit:
 			b.WriteString("Press and release BOOT within 30 seconds to initialize HMAC.")
 		case restoreApply:
-			b.WriteString("Syncing, unmounting and restoring. Keep the device connected.")
+			if w.transfer != nil {
+				b.WriteString("Copying, verifying and restoring. Keep the target connected.")
+			} else {
+				b.WriteString("Syncing, unmounting and restoring. Keep the device connected.")
+			}
 		}
 		return b.String()
 	}
@@ -404,7 +494,11 @@ func (m model) viewRestore() string {
 			b.WriteString("4–32 bytes, no spaces\n")
 		} else {
 			label = restoreFields[w.field]
-			b.WriteString("8–64 bytes each, no spaces · 85 bytes total for all three secrets\n")
+			if w.transfer != nil {
+				fmt.Fprintf(&b, "Choose target secrets. No spaces, 8+ bytes each, %d bytes total.\n", 85-len(w.transfer.password))
+			} else {
+				b.WriteString("8–64 bytes each, no spaces · 85 bytes total for all three secrets\n")
+			}
 		}
 		fmt.Fprintf(&b, "\n  %s   %s▌", label, strings.Repeat("•", utf8.RuneCountInString(w.input)))
 		help = "Enter continue · Esc cancel"
@@ -415,8 +509,16 @@ func (m model) viewRestore() string {
 		}
 		b.WriteString("Close files on the drive. Linux will unmount it before restore.")
 		help = "y unmount and restore · n/Esc cancel"
+		if w.transfer != nil {
+			b.WriteString("\nThe target will lock after transfer. Cancelling leaves it unlocked.")
+			help = "y transfer and replace · n/Esc cancel"
+		}
 	case restoreDone:
-		b.WriteString(okStyle.Render("Restore accepted · device status verified") + "\n")
+		if w.transfer != nil {
+			b.WriteString(okStyle.Render("Transfer complete · copy and target status verified") + "\n")
+		} else {
+			b.WriteString(okStyle.Render("Restore accepted · device status verified") + "\n")
+		}
 		fmt.Fprintf(&b, "Device %s · profiles %d · active profile %d\n", m.status.State, m.status.Profiles, m.status.Profile)
 		if w.backup.format == combined {
 			fmt.Fprintf(&b, "HMAC credentials %s · unlock with the new passphrase.\n", statusOrUnknown(m.status.HMACCreds))
@@ -425,7 +527,11 @@ func (m model) viewRestore() string {
 		}
 		b.WriteString("Verify credentials and test login before retiring the original.")
 	case restoreFailed:
-		help = "r recheck · Enter/Esc back"
+		if w.transfer != nil {
+			b.WriteString("Transfer stopped. Check the target lock state.\n")
+		} else {
+			help = "r recheck · Enter/Esc back"
+		}
 	}
 	if w.problem != "" {
 		b.WriteString("\n" + errStyle.Render(w.problem))

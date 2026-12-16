@@ -1,0 +1,264 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// A transfer has a single source and a single destination. The encrypted
+// payload is held in memory until the final replacement is confirmed.
+type transferBackup struct {
+	source, target portInfo
+	status         Status
+	data           []byte
+	password       string
+}
+
+func (b *transferBackup) discard() {
+	clear(b.data)
+	b.data = nil
+	b.password = ""
+}
+
+func (a restoreAccess) mounted(p portInfo) (restoreDrive, error) {
+	d, err := a.locate(p)
+	if err != nil || d.mount != "" {
+		return d, err
+	}
+	// The kernel may still be detecting the FAT volume after DISK UNLOCK.
+	for i := 0; i < 4; i++ {
+		err = a.mount(d)
+		current, e := a.locate(p)
+		if e != nil {
+			return restoreDrive{}, e
+		}
+		if current.node != d.node {
+			return restoreDrive{}, errors.New("USB drive changed while mounting")
+		}
+		if current.mount != "" {
+			return current, nil
+		}
+		if err == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if err == nil {
+		err = errors.New("Cannot verify Linux mount")
+	}
+	return restoreDrive{}, err
+}
+
+// Firmware can change the directory behind a mounted FAT filesystem. A
+// fresh mount makes the pre-existing backup check independent of cached entries.
+func (a restoreAccess) freshMount(p portInfo) (restoreDrive, error) {
+	d, err := a.locate(p)
+	if err != nil {
+		return restoreDrive{}, err
+	}
+	if d.mount != "" {
+		if err = a.detach(p, d); err != nil {
+			return restoreDrive{}, err
+		}
+	}
+	fresh, err := a.mounted(p)
+	if err == nil && fresh.node != d.node {
+		return restoreDrive{}, errors.New("Drive changed while refreshing mount")
+	}
+	return fresh, err
+}
+
+func (a restoreAccess) detach(p portInfo, d restoreDrive) error {
+	current, err := a.locate(p)
+	if err != nil || d != current {
+		return errors.New("Drive changed before unmount")
+	}
+	if d.mount != "" {
+		if err = a.unmount(d); err != nil {
+			return err
+		}
+	}
+	current, err = a.locate(p)
+	if err != nil || current.node != d.node || current.mount != "" {
+		return errors.New("Cannot verify drive unmount")
+	}
+	return nil
+}
+
+func (d restoreDrive) requireEmptySlot() error {
+	if d.mount == "" {
+		return errors.New("Drive is not mounted")
+	}
+	_, err := os.Lstat(filepath.Join(d.mount, "FJAEGER.BAK"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("FJAEGER.BAK already exists on %s. Save it elsewhere and remove it before transfer.", d.node)
+}
+
+func lockTransferDevice(dev *Device) error {
+	reply, err := dev.Exec("LOCK")
+	if err != nil {
+		return err
+	}
+	if reply != "OK locked" {
+		return errors.New("Unexpected lock reply")
+	}
+	s, err := restoreStatus(dev)
+	if err != nil || s.State != "locked" || s.Disk != "locked" || s.FlushPending {
+		return errors.New("Could not verify lock. Keep the device powered and check status.")
+	}
+	return nil
+}
+
+// The firmware removes its temporary backup on LOCK. Never lock while Linux
+// has the filesystem mounted or force-lock a drive with pending writes.
+func (a restoreAccess) cleanup(dev *Device, p portInfo, node string) error {
+	d, err := a.locate(p)
+	if err != nil || d.node != node {
+		return errors.New("Cannot confirm drive identity for cleanup")
+	}
+	if err = a.detach(p, d); err != nil {
+		return err
+	}
+	return lockTransferDevice(dev)
+}
+
+func (a restoreAccess) export(source, target *Device, from, to portInfo) (backup *transferBackup, err error) {
+	if !distinctDevices(from, to) || source == target {
+		return nil, errors.New("Select two different Fjaeger devices")
+	}
+	status, err := restoreStatus(source)
+	if err != nil {
+		return nil, err
+	}
+	if err = readyForRestore(status); err != nil {
+		return nil, fmt.Errorf("Source: %w", err)
+	}
+	dest, err := restoreStatus(target)
+	if err != nil {
+		return nil, err
+	}
+	if err = readyForRestore(dest); err != nil {
+		return nil, fmt.Errorf("Target: %w", err)
+	}
+	if status.HMAC == "disabled" && dest.HMAC == "enabled" {
+		return nil, errors.New("Legacy source cannot replace an initialized HMAC store.")
+	}
+	src, err := a.freshMount(from)
+	if err != nil {
+		return nil, err
+	}
+	dst, err := a.freshMount(to)
+	if err != nil {
+		return nil, err
+	}
+	if src.node == dst.node || src.mount == dst.mount {
+		return nil, errors.New("Both devices map to the same drive")
+	}
+	if err = dst.requireEmptySlot(); err != nil {
+		return nil, err
+	}
+	if err = src.requireEmptySlot(); err != nil {
+		return nil, err
+	}
+	// Avoid concurrent Linux and firmware updates to FAT metadata.
+	if err = a.detach(from, src); err != nil {
+		return nil, err
+	}
+	secret := make([]byte, 16)
+	rand.Read(secret)
+	pw := base64.RawURLEncoding.EncodeToString(secret)
+	clear(secret)
+	defer func() {
+		if e := a.cleanup(source, from, src.node); e != nil {
+			err = errors.Join(err, fmt.Errorf("Check source lock and temporary file: %w", e))
+			if backup != nil {
+				backup.discard()
+				backup = nil
+			}
+		}
+	}()
+	reply, err := source.Exec("BACKUP " + pw)
+	if err != nil {
+		return nil, fmt.Errorf("Source backup: %w", err)
+	}
+	if reply != "OK backup written to FJAEGER.BAK" {
+		return nil, errors.New("Source did not confirm backup")
+	}
+	fresh, err := a.mounted(from)
+	if err != nil {
+		return nil, err
+	}
+	if fresh.node != src.node {
+		return nil, errors.New("Source drive changed")
+	}
+	data, err := fresh.readBackup()
+	if err != nil {
+		return nil, err
+	}
+	info, err := inspectBackup(data)
+	if err != nil {
+		return nil, err
+	}
+	if (info.format == combined) != (status.HMAC == "enabled") {
+		return nil, errors.New("Source backup format does not match HMAC status")
+	}
+	return &transferBackup{from, to, status, data, pw}, nil
+}
+
+// Return ownership separately so a failed exclusive create never triggers
+// cleanup of a pre-existing file. Re-read after unmount to bypass cached data.
+func (a restoreAccess) stage(b *transferBackup, d restoreDrive, want backupInfo) (bool, error) {
+	// Pin the mount while checking its identity and opening the file.
+	root, err := os.OpenRoot(d.mount)
+	if err != nil {
+		return false, err
+	}
+	current, err := a.locate(b.target)
+	if err != nil || current != d {
+		root.Close()
+		return false, errors.New("Target drive changed before copy")
+	}
+	f, err := root.OpenFile("FJAEGER.BAK", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	root.Close()
+	if err != nil {
+		return false, err
+	}
+	_, err = f.Write(b.data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return true, err
+	}
+	if err = a.detach(b.target, d); err != nil {
+		return true, err
+	}
+	fresh, err := a.mounted(b.target)
+	if err != nil {
+		return true, err
+	}
+	if fresh.node != d.node {
+		return true, errors.New("Target drive changed")
+	}
+	got, err := fresh.inspect()
+	if err != nil {
+		return true, err
+	}
+	if got != want {
+		return true, errors.New("Target copy differs from the source. Restore was not sent.")
+	}
+	return true, a.detach(b.target, fresh)
+}

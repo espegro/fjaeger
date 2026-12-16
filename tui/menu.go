@@ -45,9 +45,10 @@ var sections = []section{
 		command("Force lock and discard pending writes", "DISK LOCK FORCE YES", true),
 		command("Format drive and erase all files", "DISK FORMAT YES", true),
 	}},
-	{title: "Backup & restore", hint: "Export or restore an encrypted backup", items: []act{
+	{title: "Backup & restore", hint: "Save, restore or transfer to another device", items: []act{
 		command("Save backup to drive", "BACKUP", false, fieldDef{"Backup password", true}),
 		{kind: kRestore, label: "Restore backup from drive"},
+		{kind: kTransfer, label: "Transfer between devices"},
 	}},
 	{title: "HMAC & LUKS", hint: "Credentials and authorization policy", items: []act{
 		command("List credentials", "HMAC LIST", false),

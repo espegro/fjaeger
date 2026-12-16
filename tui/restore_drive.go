@@ -106,39 +106,49 @@ func driveMount(mounts, id string) (string, error) {
 	return mount, nil
 }
 
-func (d restoreDrive) inspect() (backupInfo, error) {
+func (d restoreDrive) readBackup() ([]byte, error) {
 	if d.mount == "" {
-		return backupInfo{}, errors.New("Mount the unlocked drive in Linux and retry.")
+		return nil, errors.New("Mount the unlocked drive in Linux and retry.")
 	}
 	f, err := os.Open(filepath.Join(d.mount, "FJAEGER.BAK"))
 	if errors.Is(err, os.ErrNotExist) {
-		return backupInfo{}, errors.New("Copy FJAEGER.BAK to the root of this drive, then retry.")
+		return nil, errors.New("Copy FJAEGER.BAK to the root of this drive, then retry.")
 	}
 	if err != nil {
-		return backupInfo{}, err
+		return nil, err
 	}
 	defer f.Close()
 	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return backupInfo{}, errors.New("Expected a regular FJAEGER.BAK file.")
+		return nil, errors.New("Expected a regular FJAEGER.BAK file.")
 	}
 	if err = f.Sync(); err != nil {
-		return backupInfo{}, fmt.Errorf("Cannot sync backup: %w", err)
+		return nil, fmt.Errorf("Cannot sync backup: %w", err)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 32769))
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (d restoreDrive) inspect() (backupInfo, error) {
+	data, err := d.readBackup()
 	if err != nil {
 		return backupInfo{}, err
 	}
 	return inspectBackup(data)
 }
 
-func (d restoreDrive) unmount() error {
+func (d restoreDrive) unmount() error     { return d.volumeCommand("unmount") }
+func (d restoreDrive) mountVolume() error { return d.volumeCommand("mount") }
+func (d restoreDrive) volumeCommand(action string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := exec.LookPath("udisksctl"); err != nil {
 		return errors.New("Restore needs udisksctl from UDisks2 to unmount this drive.")
 	}
-	if err := exec.CommandContext(ctx, "udisksctl", "unmount", "-b", d.node, "--no-user-interaction").Run(); err != nil {
-		return errors.New("Cannot unmount drive. Close files and file manager windows, check udisksctl and retry.")
+	if err := exec.CommandContext(ctx, "udisksctl", action, "-b", d.node, "--no-user-interaction").Run(); err != nil {
+		return fmt.Errorf("Cannot %s %s. Close files and file manager windows, check udisksctl and retry.", action, d.node)
 	}
 	return nil
 }

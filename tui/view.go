@@ -22,6 +22,8 @@ func (m model) View() string {
 		return m.viewConsole()
 	case scrList:
 		return m.viewList()
+	case scrTransfer:
+		return m.viewTransfer()
 	case scrRestore:
 		return m.viewRestore()
 	case scrSetup:
